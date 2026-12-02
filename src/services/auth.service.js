@@ -1,0 +1,600 @@
+'use strict';
+
+const { query } = require('../config/db');
+const { HttpError } = require('../middlewares/errors');
+const {
+  signAccessToken,
+  signRefreshToken,
+  verifyToken,
+  jwtOptions,
+} = require('../middlewares/auth');
+const {
+  hashPassword,
+  verifyPassword,
+  makeOtp,
+  makeReferralCode,
+  makeToken,
+} = require('../utils/crypto');
+const {
+  sendVerificationOtp,
+  sendPasswordResetOtp,
+} = require('../utils/mail');
+const storage = require('./storage.service');
+const { ensureAuthTables } = require('../utils/ensure-auth-tables');
+
+async function authResponse(user, deviceId) {
+  const profiles = await query(
+    'SELECT ProfileCompleted, PreferredGlucoseUnit, ProfilePictureUrl FROM PatientProfile WHERE UserId=? LIMIT 1',
+    [user.Id],
+  );
+  const profile = profiles[0] || {};
+  const customKey =
+    storage.uploadedAvatarKey(profile.ProfilePictureUrl) ||
+    storage.uploadedAvatarKey(user.ProfilePictureUrl);
+  let profilePictureUrl = null;
+  if (!customKey) {
+    for (const candidate of [profile.ProfilePictureUrl, user.ProfilePictureUrl]) {
+      const url = String(candidate || '').trim();
+      if (url.startsWith('https://') || url.startsWith('http://')) {
+        profilePictureUrl = url;
+        break;
+      }
+    }
+  }
+  const accessToken = signAccessToken(user, deviceId);
+  const refreshToken = signRefreshToken(user, deviceId);
+  return {
+    success: true,
+    message: 'Authentication successful.',
+    accessToken,
+    refreshToken,
+    expiresAt: new Date(Date.now() + jwtOptions().accessMinutes * 60_000),
+    user: {
+      id: user.Id,
+      fullName: user.FullName,
+      email: user.Email,
+      authProvider: user.AuthProvider,
+      hasPassword: Boolean(user.PasswordHash),
+      emailVerified: Boolean(user.EmailVerified),
+      profileCompleted: Boolean(profile.ProfileCompleted),
+      preferredGlucoseUnit: profile.PreferredGlucoseUnit || 'mg/dL',
+      referralCode: user.ReferralCode,
+      profilePictureUrl,
+      hasProfilePicture: Boolean(customKey || profilePictureUrl),
+      hasCustomProfilePicture: Boolean(customKey),
+    },
+  };
+}
+
+async function findUserByEmail(email) {
+  const rows = await query('SELECT * FROM Users WHERE Email=? LIMIT 1', [email]);
+  return rows[0] || null;
+}
+
+async function findUserById(id) {
+  const rows = await query('SELECT * FROM Users WHERE Id=? LIMIT 1', [id]);
+  return rows[0] || null;
+}
+
+function logOtp(kind, email, otp) {
+  // Always log locally so OTP still works if SMTP is down.
+  console.log(`[AUTH] ${kind} OTP for ${email}: ${otp}`);
+}
+
+async function upsertPendingSignup(params) {
+  const email = params.email;
+  const otp = makeOtp();
+  const token = makeToken();
+  await query(
+    'UPDATE PendingEmailSignups SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE Email=? AND IsUsed=0',
+    [email],
+  );
+  await query(
+    `INSERT INTO PendingEmailSignups(
+      Email,FullName,PasswordHash,PhoneNumber,DateOfBirth,Gender,PreferredGlucoseUnit,
+      Token,OtpCode,ExpiresAt,IsUsed,CreatedAt
+    ) VALUES(?,?,?,?,?,?,?,?,?,DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE),0,UTC_TIMESTAMP())`,
+    [
+      email,
+      params.fullName.trim(),
+      params.passwordHash,
+      params.phoneNumber || null,
+      params.dateOfBirth || null,
+      params.gender || null,
+      params.preferredGlucoseUnit || 'mg/dL',
+      token,
+      otp,
+    ],
+  );
+  logOtp('email-verify', email, otp);
+  void sendVerificationOtp(params.fullName.trim(), email, otp);
+  return otp;
+}
+
+async function register(body) {
+  const email = String(body.email || '').trim().toLowerCase();
+  const fullName = String(body.fullName || '').trim();
+  const password = String(body.password || '');
+  if (!email || !fullName || !password) {
+    throw new HttpError(400, 'fullName, email, and password are required.');
+  }
+
+  const existing = await findUserByEmail(email);
+  if (existing) {
+    if (existing.EmailVerified || existing.AuthProvider !== 'Email') {
+      throw new HttpError(400, 'An account with this email already exists. Please log in instead.');
+    }
+    await query('DELETE FROM PatientProfile WHERE UserId=?', [existing.Id]);
+    await query('DELETE FROM Users WHERE Id=?', [existing.Id]);
+  }
+
+  await upsertPendingSignup({
+    email,
+    fullName,
+    passwordHash: await hashPassword(password),
+    phoneNumber: body.phoneNumber,
+    dateOfBirth: body.dateOfBirth,
+    gender: body.gender,
+    preferredGlucoseUnit: body.preferredGlucoseUnit || 'mg/dL',
+  });
+
+  return {
+    success: true,
+    requiresEmailVerification: true,
+    email,
+    message: 'Enter the 6-digit code we sent to your email to finish creating your account.',
+  };
+}
+
+async function verifyEmail(body) {
+  const email = String(body.email || '').trim().toLowerCase();
+  const code = String(body.code || '').trim();
+  if (!email || !code) throw new HttpError(400, 'email and code are required.');
+
+  const pendingRows = await query(
+    `SELECT Id,FullName,PasswordHash,PhoneNumber,DateOfBirth,Gender,PreferredGlucoseUnit
+     FROM PendingEmailSignups
+     WHERE Email=? AND OtpCode=? AND IsUsed=0 AND ExpiresAt>UTC_TIMESTAMP()
+     ORDER BY CreatedAt DESC LIMIT 1`,
+    [email, code],
+  );
+
+  if (pendingRows.length) {
+    const pending = pendingRows[0];
+    const clash = await findUserByEmail(email);
+    if (clash) {
+      if (clash.EmailVerified || clash.AuthProvider !== 'Email') {
+        throw new HttpError(400, 'An account with this email already exists. Please log in instead.');
+      }
+      await query('DELETE FROM PatientProfile WHERE UserId=?', [clash.Id]);
+      await query('DELETE FROM Users WHERE Id=?', [clash.Id]);
+    }
+
+    const result = await query(
+      `INSERT INTO Users(FullName,Email,PasswordHash,AuthProvider,EmailVerified,IsActive,ReferralCode,TokenVersion,LastLoginAt,CreatedAt)
+       VALUES(?,?,?,'Email',1,1,?,0,UTC_TIMESTAMP(),UTC_TIMESTAMP())`,
+      [
+        String(pending.FullName || '').trim(),
+        email,
+        pending.PasswordHash,
+        makeReferralCode(),
+      ],
+    );
+    const userId = result.insertId;
+    await query(
+      `INSERT INTO PatientProfile(
+        UserId,PhoneNumber,DateOfBirth,Gender,PreferredGlucoseUnit,Language,Theme,ProfileCompleted,CreatedAt
+      ) VALUES(?,?,?,?,?, 'English','System',0,UTC_TIMESTAMP())`,
+      [
+        userId,
+        pending.PhoneNumber || null,
+        pending.DateOfBirth || null,
+        pending.Gender || null,
+        pending.PreferredGlucoseUnit || 'mg/dL',
+      ],
+    );
+    await query(
+      'UPDATE PendingEmailSignups SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE Id=?',
+      [pending.Id],
+    );
+    const user = await findUserById(userId);
+    return authResponse(user);
+  }
+
+  const rows = await query(
+    `SELECT Id,UserId FROM EmailVerificationRequests
+     WHERE Email=? AND OtpCode=? AND IsUsed=0 AND ExpiresAt>UTC_TIMESTAMP()
+     ORDER BY CreatedAt DESC LIMIT 1`,
+    [email, code],
+  );
+  if (!rows.length) throw new HttpError(400, 'Invalid or expired verification code.');
+
+  const user = await findUserById(rows[0].UserId);
+  if (!user || !user.IsActive) throw new HttpError(400, 'User not found.');
+  await query(
+    'UPDATE Users SET EmailVerified=1, LastLoginAt=UTC_TIMESTAMP() WHERE Id=?',
+    [user.Id],
+  );
+  await query(
+    'UPDATE EmailVerificationRequests SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE Id=?',
+    [rows[0].Id],
+  );
+  user.EmailVerified = 1;
+  return authResponse(user);
+}
+
+async function resendVerification(body) {
+  const email = String(body.email || '').trim().toLowerCase();
+  const pending = await query(
+    `SELECT FullName,PasswordHash,PhoneNumber,DateOfBirth,Gender,PreferredGlucoseUnit
+     FROM PendingEmailSignups
+     WHERE Email=? AND IsUsed=0 AND ExpiresAt>UTC_TIMESTAMP()
+     ORDER BY CreatedAt DESC LIMIT 1`,
+    [email],
+  );
+  if (pending.length) {
+    const row = pending[0];
+    await upsertPendingSignup({
+      email,
+      fullName: row.FullName,
+      passwordHash: row.PasswordHash,
+      phoneNumber: row.PhoneNumber,
+      dateOfBirth: row.DateOfBirth,
+      gender: row.Gender,
+      preferredGlucoseUnit: row.PreferredGlucoseUnit,
+    });
+  } else {
+    const user = await findUserByEmail(email);
+    if (user && user.IsActive && !user.EmailVerified) {
+      const otp = makeOtp();
+      const token = makeToken();
+      await query(
+        'UPDATE EmailVerificationRequests SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE Email=? AND IsUsed=0',
+        [email],
+      );
+      await query(
+        `INSERT INTO EmailVerificationRequests(UserId,Email,Token,OtpCode,ExpiresAt,IsUsed,CreatedAt)
+         VALUES(?,?,?,?,DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE),0,UTC_TIMESTAMP())`,
+        [user.Id, email, token, otp],
+      );
+      logOtp('email-verify', email, otp);
+      void sendVerificationOtp(user.FullName, email, otp);
+    }
+  }
+  return {
+    success: true,
+    requiresEmailVerification: true,
+    email,
+    message: 'If the account exists, a verification code was sent to your email.',
+  };
+}
+
+async function login(body) {
+  const email = String(body.email || '').trim().toLowerCase();
+  const password = String(body.password || '');
+  const user = await findUserByEmail(email);
+  const ok = user && (await verifyPassword(password, user.PasswordHash));
+  if (!user || !ok) throw new HttpError(401, 'Invalid email or password.');
+  if (!user.IsActive) {
+    throw new HttpError(401, 'This account is disabled. Contact support to reactivate it.');
+  }
+  if (!user.EmailVerified && user.AuthProvider === 'Email') {
+    throw new HttpError(401, 'Please verify your email before signing in.', {
+      requiresEmailVerification: true,
+      email: user.Email,
+    });
+  }
+  void query(
+    'UPDATE Users SET LastLoginAt=UTC_TIMESTAMP(), LastLoginDeviceId=?, LastLoginDeviceInfo=? WHERE Id=?',
+    [body.deviceId || null, body.deviceInfo || null, user.Id],
+  ).catch(() => undefined);
+  return authResponse(user, body.deviceId);
+}
+
+async function refresh(body) {
+  try {
+    const payload = verifyToken(String(body.refreshToken || ''));
+    if (payload.token_type !== 'refresh') throw new Error('bad type');
+    const user = await findUserById(Number(payload.sub));
+    if (!user || !user.IsActive) throw new Error('inactive');
+    if (Number(user.TokenVersion) !== Number(payload.token_version)) throw new Error('version');
+    return authResponse(user, payload.device_id);
+  } catch {
+    throw new HttpError(401, 'Invalid or expired refresh token.');
+  }
+}
+
+async function logoutAll(userId) {
+  await query('UPDATE Users SET TokenVersion=TokenVersion+1 WHERE Id=?', [userId]);
+  return { message: 'Logged out from all devices.' };
+}
+
+async function changePassword(userId, body) {
+  const user = await findUserById(userId);
+  if (!user) throw new HttpError(404, 'User not found.');
+
+  const newPassword = String(
+    body.newPassword || body.password || body.new_password || '',
+  );
+  if (newPassword.length < 8) {
+    throw new HttpError(400, 'Password must contain at least 8 characters.');
+  }
+
+  const settingFirst = !user.PasswordHash;
+  if (!settingFirst) {
+    const current = String(
+      body.currentPassword ||
+        body.oldPassword ||
+        body.current_password ||
+        body.old_password ||
+        '',
+    );
+    if (!current) {
+      throw new HttpError(400, 'Current password is required.');
+    }
+    const ok = await verifyPassword(current, user.PasswordHash);
+    if (!ok) throw new HttpError(400, 'Current password is incorrect.');
+  }
+
+  const hash = await hashPassword(newPassword);
+  await query(
+    'UPDATE Users SET PasswordHash=?, TokenVersion=TokenVersion+1, UpdatedAt=UTC_TIMESTAMP() WHERE Id=?',
+    [hash, userId],
+  );
+
+  // TokenVersion bumped — issue fresh JWTs so the open session stays valid.
+  const refreshed = await findUserById(userId);
+  const deviceId = 'password-change';
+  const accessToken = signAccessToken(refreshed, deviceId);
+  const refreshToken = signRefreshToken(refreshed, deviceId);
+
+  return {
+    success: true,
+    message: settingFirst
+      ? 'Password set successfully.'
+      : 'Password changed successfully.',
+    hasPassword: true,
+    accessToken,
+    refreshToken,
+    expiresAt: new Date(Date.now() + jwtOptions().accessMinutes * 60_000),
+  };
+}
+
+async function forgot(body) {
+  const email = String(body.email || '').trim().toLowerCase();
+  if (!email) {
+    throw new HttpError(400, 'Email is required.');
+  }
+
+  await ensureAuthTables();
+
+  const user = await findUserByEmail(email);
+  if (user && user.IsActive) {
+    // Google-only accounts have no password to reset via email OTP.
+    if (!user.PasswordHash && String(user.AuthProvider || '').toLowerCase() === 'google') {
+      return {
+        success: true,
+        message:
+          'This account uses Google Sign-In. Sign in with Google, or set a password from Privacy & Security after signing in.',
+        authProvider: 'Google',
+        requiresGoogleSignIn: true,
+      };
+    }
+
+    const otp = makeOtp();
+    const token = makeToken();
+    await query(
+      'UPDATE PasswordResetRequests SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE Email=? AND IsUsed=0',
+      [email],
+    );
+    await query(
+      `INSERT INTO PasswordResetRequests(UserId,Email,Token,OtpCode,ExpiresAt,IsUsed,CreatedAt)
+       VALUES(?,?,?,?,DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE),0,UTC_TIMESTAMP())`,
+      [user.Id, email, token, otp],
+    );
+    logOtp('password-reset', email, otp);
+    void sendPasswordResetOtp(email, otp);
+  }
+  return {
+    success: true,
+    message: 'If the account exists, reset instructions were sent to your email.',
+  };
+}
+
+async function verifyReset(body) {
+  await ensureAuthTables();
+  const email = String(body.email || '').trim().toLowerCase();
+  const code = String(body.code || '').trim();
+  const rows = await query(
+    `SELECT Token FROM PasswordResetRequests
+     WHERE Email=? AND OtpCode=? AND IsUsed=0 AND ExpiresAt>UTC_TIMESTAMP()
+     ORDER BY CreatedAt DESC LIMIT 1`,
+    [email, code],
+  );
+  if (!rows.length) throw new HttpError(400, 'Invalid or expired reset code.');
+  return {
+    success: true,
+    message: 'Code verified successfully.',
+    resetToken: rows[0].Token,
+  };
+}
+
+async function resetPassword(body) {
+  await ensureAuthTables();
+  const email = String(body.email || '').trim().toLowerCase();
+  const tokenOrCode = String(body.tokenOrCode || body.token || '').trim();
+  const newPassword = String(body.newPassword || '');
+  if (!tokenOrCode || !newPassword) {
+    throw new HttpError(400, 'Reset token or code is required.');
+  }
+  const rows = await query(
+    `SELECT Id,UserId FROM PasswordResetRequests
+     WHERE Email=? AND (Token=? OR OtpCode=?) AND IsUsed=0 AND ExpiresAt>UTC_TIMESTAMP()
+     ORDER BY CreatedAt DESC LIMIT 1`,
+    [email, tokenOrCode, tokenOrCode],
+  );
+  if (!rows.length) throw new HttpError(400, 'Invalid or expired reset token/code.');
+  const hash = await hashPassword(newPassword);
+  await query(
+    'UPDATE Users SET PasswordHash=?, TokenVersion=TokenVersion+1, UpdatedAt=UTC_TIMESTAMP() WHERE Id=?',
+    [hash, rows[0].UserId],
+  );
+  await query(
+    'UPDATE PasswordResetRequests SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE Id=?',
+    [rows[0].Id],
+  );
+  return { success: true, message: 'Password reset successfully.' };
+}
+
+async function deleteAccount(userId) {
+  await query(
+    'UPDATE CGMDevices SET IsActive=0, ConnectionStatus="Disconnected", UpdatedAt=UTC_TIMESTAMP() WHERE UserId=?',
+    [userId],
+  );
+  await query(
+    'UPDATE Sensors SET IsActive=0, Status="Stopped" WHERE UserId=? AND IsActive=1',
+    [userId],
+  );
+  await query(
+    'UPDATE Users SET IsActive=0, TokenVersion=TokenVersion+1, UpdatedAt=UTC_TIMESTAMP() WHERE Id=?',
+    [userId],
+  );
+  return {
+    success: true,
+    message:
+      'Account disabled successfully. Register again with this email and complete your details to reactivate it.',
+  };
+}
+
+async function social(body) {
+  if (String(body.provider || '').toLowerCase() !== 'google') {
+    throw new HttpError(400, 'This social provider is not supported.');
+  }
+  const clientId = process.env.GOOGLE_CLIENT_ID || '';
+  if (!clientId) throw new HttpError(400, 'Google authentication is not configured.');
+
+  const idToken = String(body.idToken || '');
+  const response = await fetch(
+    `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`,
+  );
+  const google = await response.json();
+  if (!response.ok) {
+    throw new HttpError(401, 'The Google sign-in token is invalid or expired.');
+  }
+
+  const extraIds = String(process.env.GOOGLE_CLIENT_IDS || '')
+    .split(/[,;]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const allowed = new Set([clientId, ...extraIds]);
+  if (!allowed.has(google.aud)) {
+    throw new HttpError(401, 'The Google sign-in token is invalid or expired.');
+  }
+  if (String(google.email_verified).toLowerCase() !== 'true') {
+    throw new HttpError(401, 'Google email is not verified');
+  }
+
+  const email = String(google.email).toLowerCase();
+  let rows = await query('SELECT * FROM Users WHERE GoogleSubjectId=? LIMIT 1', [google.sub]);
+  let user = rows[0] || null;
+
+  if (!user) {
+    const byEmail = await findUserByEmail(email);
+    if (byEmail) {
+      if (byEmail.GoogleSubjectId && byEmail.GoogleSubjectId !== google.sub) {
+        throw new HttpError(409, 'This email is linked to a different Google account.');
+      }
+      if (!byEmail.GoogleSubjectId && byEmail.PasswordHash) {
+        throw new HttpError(
+          409,
+          'An email/password account already exists for this address. Sign in with email, then link Google from profile.',
+        );
+      }
+      user = byEmail;
+    }
+  }
+
+  if (user && !user.IsActive) {
+    user = null;
+  }
+
+  const picture = String(body.photoUrl || body.picture || google.picture || '').trim();
+  const pictureUrl =
+    picture.startsWith('https://') || picture.startsWith('http://') ? picture : '';
+
+  if (!user) {
+    const fullName = String(body.fullName || google.name || email.split('@')[0]).trim();
+    const result = await query(
+      `INSERT INTO Users(FullName,Email,PasswordHash,AuthProvider,GoogleSubjectId,EmailVerified,IsActive,ReferralCode,TokenVersion,CreatedAt,LastLoginAt,LastLoginDeviceId,LastLoginDeviceInfo,ProfilePictureUrl)
+       VALUES(?,?,NULL,'Google',?,1,1,?,0,UTC_TIMESTAMP(),UTC_TIMESTAMP(),?,?,?)`,
+      [
+        fullName,
+        email,
+        google.sub,
+        makeReferralCode(),
+        body.deviceId || null,
+        body.deviceInfo || null,
+        pictureUrl || null,
+      ],
+    );
+    const userId = result.insertId;
+    const hasPatientInfo = Boolean(String(body.phoneNumber || '').trim() || body.dateOfBirth);
+    await query(
+      `INSERT INTO PatientProfile(
+        UserId,PhoneNumber,DateOfBirth,Gender,PreferredGlucoseUnit,Language,Theme,ProfileCompleted,ProfilePictureUrl,CreatedAt
+      ) VALUES(?,?,?,?,?, 'English','System',?,?,UTC_TIMESTAMP())`,
+      [
+        userId,
+        body.phoneNumber || null,
+        body.dateOfBirth || null,
+        body.gender || null,
+        body.preferredGlucoseUnit || 'mg/dL',
+        hasPatientInfo ? 1 : 0,
+        pictureUrl || null,
+      ],
+    );
+    user = await findUserById(userId);
+  } else {
+    await query(
+      `UPDATE Users SET GoogleSubjectId=?, EmailVerified=1, LastLoginAt=UTC_TIMESTAMP(),
+       LastLoginDeviceId=COALESCE(?, LastLoginDeviceId), LastLoginDeviceInfo=COALESCE(?, LastLoginDeviceInfo),
+       UpdatedAt=UTC_TIMESTAMP() WHERE Id=?`,
+      [google.sub, body.deviceId || null, body.deviceInfo || null, user.Id],
+    );
+    // Keep Google photo as default until the user uploads a custom avatar.
+    if (pictureUrl) {
+      const currentUserPic = String(user.ProfilePictureUrl || '');
+      if (!storage.uploadedAvatarKey(currentUserPic)) {
+        await query('UPDATE Users SET ProfilePictureUrl=? WHERE Id=?', [
+          pictureUrl,
+          user.Id,
+        ]);
+        await query(
+          `UPDATE PatientProfile
+           SET ProfilePictureUrl=?
+           WHERE UserId=?
+             AND (ProfilePictureUrl IS NULL OR ProfilePictureUrl = '' OR ProfilePictureUrl NOT LIKE 'avatars/%')`,
+          [pictureUrl, user.Id],
+        );
+      }
+    }
+    user = await findUserById(user.Id);
+  }
+
+  return authResponse(user, body.deviceId);
+}
+
+module.exports = {
+  register,
+  verifyEmail,
+  resendVerification,
+  login,
+  refresh,
+  logoutAll,
+  changePassword,
+  forgot,
+  verifyReset,
+  resetPassword,
+  deleteAccount,
+  social,
+};
