@@ -43,6 +43,8 @@ async function authResponse(user, deviceId) {
   }
   const accessToken = signAccessToken(user, deviceId);
   const refreshToken = signRefreshToken(user, deviceId);
+  await ensureAuthTables();
+  await query('UPDATE Users SET AccessToken=? WHERE Id=?', [accessToken, user.Id]);
   return {
     success: true,
     message: 'Authentication successful.',
@@ -281,6 +283,7 @@ async function resendVerification(body) {
 }
 
 async function login(body) {
+  await ensureAuthTables();
   const email = String(body.email || '').trim().toLowerCase();
   const password = String(body.password || '');
   const user = await findUserByEmail(email);
@@ -304,11 +307,14 @@ async function login(body) {
 
 async function refresh(body) {
   try {
-    const payload = verifyToken(String(body.refreshToken || ''));
+    const raw = String(body?.refreshToken || '').trim();
+    if (!raw) throw new Error('missing');
+    const payload = verifyToken(raw);
     if (payload.token_type !== 'refresh') throw new Error('bad type');
     const user = await findUserById(Number(payload.sub));
     if (!user || !user.IsActive) throw new Error('inactive');
     if (Number(user.TokenVersion) !== Number(payload.token_version)) throw new Error('version');
+    // Issues new access JWT, writes Users.AccessToken, returns new refresh JWT.
     return authResponse(user, payload.device_id);
   } catch {
     throw new HttpError(401, 'Invalid or expired refresh token.');
@@ -316,7 +322,11 @@ async function refresh(body) {
 }
 
 async function logoutAll(userId) {
-  await query('UPDATE Users SET TokenVersion=TokenVersion+1 WHERE Id=?', [userId]);
+  await ensureAuthTables();
+  await query(
+    'UPDATE Users SET AccessToken=NULL, TokenVersion=TokenVersion+1 WHERE Id=?',
+    [userId],
+  );
   return { message: 'Logged out from all devices.' };
 }
 
@@ -355,20 +365,13 @@ async function changePassword(userId, body) {
 
   // TokenVersion bumped — issue fresh JWTs so the open session stays valid.
   const refreshed = await findUserById(userId);
-  const deviceId = 'password-change';
-  const accessToken = signAccessToken(refreshed, deviceId);
-  const refreshToken = signRefreshToken(refreshed, deviceId);
-
-  return {
-    success: true,
+  return authResponse(refreshed, 'password-change').then((payload) => ({
+    ...payload,
     message: settingFirst
       ? 'Password set successfully.'
       : 'Password changed successfully.',
     hasPassword: true,
-    accessToken,
-    refreshToken,
-    expiresAt: new Date(Date.now() + jwtOptions().accessMinutes * 60_000),
-  };
+  }));
 }
 
 async function forgot(body) {
@@ -471,8 +474,9 @@ async function deleteAccount(userId) {
     'UPDATE Sensors SET IsActive=0, Status="Stopped" WHERE UserId=? AND IsActive=1',
     [userId],
   );
+  await ensureAuthTables();
   await query(
-    'UPDATE Users SET IsActive=0, TokenVersion=TokenVersion+1, UpdatedAt=UTC_TIMESTAMP() WHERE Id=?',
+    'UPDATE Users SET IsActive=0, AccessToken=NULL, TokenVersion=TokenVersion+1, UpdatedAt=UTC_TIMESTAMP() WHERE Id=?',
     [userId],
   );
   return {
@@ -486,6 +490,7 @@ async function social(body) {
   if (String(body.provider || '').toLowerCase() !== 'google') {
     throw new HttpError(400, 'This social provider is not supported.');
   }
+  await ensureAuthTables();
   const clientId = process.env.GOOGLE_CLIENT_ID || '';
   if (!clientId) throw new HttpError(400, 'Google authentication is not configured.');
 

@@ -4,9 +4,20 @@ const { query } = require('../config/db');
 
 let ensured = false;
 
+async function addColumnIfMissing(table, column, definition) {
+  try {
+    await query(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (!/Duplicate column name/i.test(msg) && !/ER_DUP_FIELDNAME/i.test(msg)) {
+      throw err;
+    }
+  }
+}
+
 /**
  * Creates password-reset / email-verification tables if the hosted DB is missing them.
- * Safe to call repeatedly — runs once per process after the first success.
+ * Also ensures login/device columns on Users. Safe to call repeatedly.
  */
 async function ensureAuthTables() {
   if (ensured) return;
@@ -40,6 +51,27 @@ async function ensureAuthTables() {
       INDEX IX_EmailVerify_User (UserId)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
+
+  await addColumnIfMissing('Users', 'AccessToken', 'TEXT NULL');
+  await addColumnIfMissing('Users', 'LastLoginAt', 'DATETIME NULL');
+  await addColumnIfMissing(
+    'Users',
+    'LastLoginDeviceId',
+    'VARCHAR(128) NULL',
+  );
+  await addColumnIfMissing(
+    'Users',
+    'LastLoginDeviceInfo',
+    'VARCHAR(512) NULL',
+  );
+  await addColumnIfMissing('Users', 'GoogleSubjectId', 'VARCHAR(128) NULL');
+  await addColumnIfMissing(
+    'Users',
+    'ProfilePictureUrl',
+    'VARCHAR(1024) NULL',
+  );
+  await addColumnIfMissing('Users', 'UpdatedAt', 'DATETIME NULL');
+
   ensured = true;
 }
 

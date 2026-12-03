@@ -4,6 +4,12 @@ const { query } = require('../config/db');
 const { HttpError } = require('../middlewares/errors');
 
 function view(d) {
+  const created =
+    d.CreatedAt instanceof Date
+      ? d.CreatedAt.toISOString()
+      : d.CreatedAt
+        ? new Date(d.CreatedAt).toISOString()
+        : null;
   return {
     id: d.Id,
     deviceName: d.DeviceName || 'CGM Device',
@@ -16,6 +22,8 @@ function view(d) {
     batteryPercentage: d.BatteryPercentage == null ? null : Number(d.BatteryPercentage),
     connectionStatus: d.ConnectionStatus,
     lastConnectedAt: d.LastConnectedAt,
+    // Sensor life start — first row insert time (not LastConnectedAt).
+    createdAt: created && !Number.isNaN(Date.parse(created)) ? created : null,
   };
 }
 

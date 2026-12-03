@@ -7,6 +7,7 @@ const env = getEnv();
 
 const http = require('http');
 const express = require('express');
+const cookieParser = require('cookie-parser');
 const { corsMiddleware, corsOrigins } = require('./middlewares/cors');
 const {
   notFound,
@@ -76,6 +77,7 @@ function createApp() {
 
   app.use(accessLog());
   app.use(corsMiddleware());
+  app.use(cookieParser());
   app.use(globalLimiter);
 
   // Body parsers only for API + internal bridge — skip static/health paths.
@@ -142,9 +144,11 @@ async function startApiServer() {
   );
   server.maxHeadersCount = env.maxHeadersCount;
 
+  // Sticky cluster workers listen on port 0; primary owns the public port.
+  const isClusterWorker = process.env.CGM_CLUSTER_WORKER === '1';
   attachGlucoseHub(server, corsOrigins());
 
-  const port = env.apiPort;
+  const port = isClusterWorker ? 0 : env.apiPort;
   const host = env.apiHost;
 
   await new Promise((resolve, reject) => {
@@ -156,7 +160,7 @@ async function startApiServer() {
   });
 
   console.log(
-    `[API] listening on ${host}:${port} (pid=${process.pid}, role=${env.processRole})`,
+    `[API] listening on ${host}:${isClusterWorker ? '(cluster-worker)' : env.apiPort} (pid=${process.pid}, role=${env.processRole})`,
   );
 
   return server;

@@ -42,8 +42,18 @@ function corsMiddleware() {
     origin: corsOriginChecker(),
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-ID'],
-    exposedHeaders: ['X-Request-ID', 'RateLimit-Limit', 'RateLimit-Remaining'],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-Request-ID',
+      'Cookie',
+    ],
+    exposedHeaders: [
+      'X-Request-ID',
+      'RateLimit-Limit',
+      'RateLimit-Remaining',
+      'Set-Cookie',
+    ],
     maxAge: 600,
     optionsSuccessStatus: 204,
   });
