@@ -1,11 +1,44 @@
-
 'use strict';
 
+// Central env load must be first.
+const { loadEnv, getEnv } = require('./config/env');
+loadEnv();
+const env = getEnv();
+
+const http = require('http');
 const express = require('express');
-const { corsMiddleware } = require('./middlewares/cors');
-const { notFound, errorHandler } = require('./middlewares/errors');
+const { corsMiddleware, corsOrigins } = require('./middlewares/cors');
+const {
+  notFound,
+  errorHandler,
+  requestIdMiddleware,
+} = require('./middlewares/errors');
+const {
+  securityHeaders,
+  secureTransportHeaders,
+  enforceHttps,
+  proxySecurity,
+  parameterProtection,
+  validateHttpMethod,
+  preventSensitiveCaching,
+  payloadGuards,
+  appTrustProxyValue,
+} = require('./middlewares/security');
+const { accessLog } = require('./middlewares/accessLog');
+const { globalLimiter, authLimiter } = require('./middlewares/rateLimit');
+const { overloadProtection } = require('./middlewares/overload');
+const { metricsMiddleware } = require('./middlewares/metrics');
+const { pingWithRetry, dbConfig, closePool } = require('./config/db');
+const { attachGlucoseHub } = require('./websocket/glucoseHub');
+const {
+  startNotificationWorkers,
+  stopNotificationWorkers,
+} = require('./workers/notification.worker');
 
 const healthRoutes = require('./routes/health.routes');
+const { liveRouter } = healthRoutes;
+const metricsRoutes = require('./routes/metrics.routes');
+const internalRoutes = require('./routes/internal.routes');
 const authRoutes = require('./routes/auth.routes');
 const profileRoutes = require('./routes/profile.routes');
 const devicesRoutes = require('./routes/devices.routes');
@@ -20,77 +53,56 @@ const notificationEndpointsRoutes = require('./routes/notification-endpoints.rou
 function createApp() {
   const app = express();
 
-  app.set('trust proxy', 1);
+  app.set('trust proxy', appTrustProxyValue());
+  app.disable('x-powered-by');
 
-  // Global API Request and Response Logger
+  const overload = overloadProtection();
+  app.set('overload', overload);
+
+  // Fast path: method check + liveness before heavy middleware / parsers.
+  // Liveness responses set nosniff + no-store themselves.
+  app.use(validateHttpMethod);
+  app.use(liveRouter);
+
+  app.use(overload);
+  app.use(metricsMiddleware);
+  app.use(requestIdMiddleware);
+  app.use(proxySecurity);
+  app.use(enforceHttps);
+  app.use(securityHeaders);
+  app.use(secureTransportHeaders);
+  app.use(preventSensitiveCaching);
+  app.use(payloadGuards);
+
+  app.use(accessLog());
+  app.use(corsMiddleware());
+  app.use(globalLimiter);
+
+  // Body parsers only for API + internal bridge — skip static/health paths.
+  const jsonParser = express.json({ limit: env.jsonBodyLimit });
+  const urlencodedParser = express.urlencoded({
+    extended: true,
+    limit: env.urlencodedBodyLimit,
+    parameterLimit: env.urlencodedParameterLimit,
+  });
   app.use((req, res, next) => {
-    const startTime = Date.now();
-    const endpoint = req.path;
-    const method = req.method;
-
-    const logBodies =
-      process.env.NODE_ENV !== 'production' &&
-      process.env.API_LOG_BODY === 'true';
-
-    let responseBody;
-
-    const originalJson = res.json;
-
-    res.json = function (body) {
-      if (logBodies) {
-        responseBody = body;
-      }
-
-      return originalJson.call(this, body);
-    };
-
-    console.log('\n========== API REQUEST ==========');
-    console.log('Timestamp:', new Date().toISOString());
-    console.log('Method:', method);
-    console.log('Endpoint:', endpoint);
-
-    res.on('finish', () => {
-      const duration = Date.now() - startTime;
-
-      console.log('\n========== API RESPONSE =========');
-      console.log('Timestamp:', new Date().toISOString());
-      console.log('Method:', method);
-      console.log('Endpoint:', endpoint);
-      console.log('Status Code:', res.statusCode);
-      console.log('Execution Time:', `${duration}ms`);
-
-      if (logBodies) {
-        console.log('Query Parameters:', req.query);
-        console.log('Request Body:', req.body);
-        console.log(
-          'Response Body:',
-          JSON.stringify(responseBody, null, 2)
-        );
-      }
-
-      console.log('=================================\n');
+    const p = (req.path || '').toLowerCase();
+    if (!p.startsWith('/api') && !p.startsWith('/internal')) return next();
+    jsonParser(req, res, (err) => {
+      if (err) return next(err);
+      urlencodedParser(req, res, next);
     });
-
-    res.on('close', () => {
-      if (!res.writableFinished) {
-        console.warn(
-          `[API ABORTED] ${method} ${endpoint}`
-        );
-      }
-    });
-
-    next();
+  });
+  app.use((req, res, next) => {
+    const p = (req.path || '').toLowerCase();
+    if (!p.startsWith('/api') && !p.startsWith('/internal')) return next();
+    return parameterProtection(req, res, next);
   });
 
-  app.use(corsMiddleware());
-  app.use(express.json({ limit: '2mb' }));
-  app.use(express.urlencoded({ extended: true }));
-
-  // Health
+  app.use(metricsRoutes);
+  app.use(internalRoutes);
   app.use(healthRoutes);
-
-  // API routes
-  app.use('/api/Auth', authRoutes);
+  app.use('/api/Auth', authLimiter, authRoutes);
   app.use('/api/Profile', profileRoutes);
   app.use('/api/Devices', devicesRoutes);
   app.use('/api/Sensors', sensorsRoutes);
@@ -108,4 +120,106 @@ function createApp() {
   return app;
 }
 
-module.exports = { createApp };
+function shouldRunApi(role) {
+  return role === 'all' || role === 'api';
+}
+
+function shouldRunWorkers(role) {
+  return role === 'all' || role === 'worker';
+}
+
+async function startApiServer() {
+  const app = createApp();
+
+  const server = http.createServer(
+    {
+      maxHeaderSize: env.maxHeaderSize,
+      keepAliveTimeout: env.keepAliveTimeoutMs,
+      headersTimeout: env.headersTimeoutMs,
+      requestTimeout: env.requestTimeoutMs,
+    },
+    app,
+  );
+  server.maxHeadersCount = env.maxHeadersCount;
+
+  attachGlucoseHub(server, corsOrigins());
+
+  const port = env.apiPort;
+  const host = env.apiHost;
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, env.listenBacklog, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  console.log(
+    `[API] listening on ${host}:${port} (pid=${process.pid}, role=${env.processRole})`,
+  );
+
+  return server;
+}
+
+async function main() {
+  await pingWithRetry();
+  console.log(`[DB] Connected to ${dbConfig.host}/${dbConfig.database}`);
+
+  if (shouldRunApi(env.processRole)) {
+    try {
+      const { ensureAuthTables } = require('./utils/ensure-auth-tables');
+      await ensureAuthTables();
+    } catch (_) {
+      // non-fatal
+    }
+  }
+
+  let server = null;
+  if (shouldRunApi(env.processRole)) {
+    server = await startApiServer();
+  }
+
+  if (shouldRunWorkers(env.processRole)) {
+    startNotificationWorkers();
+  } else {
+    console.log('[API] notification workers disabled (PROCESS_ROLE=api)');
+  }
+
+  const shutdown = async (signal) => {
+    console.log(`[proc] ${signal} shutting down…`);
+    if (shouldRunWorkers(env.processRole)) {
+      stopNotificationWorkers();
+    }
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    try {
+      await closePool();
+    } catch (_) {
+      /* ignore */
+    }
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+
+  if (!shouldRunApi(env.processRole) && shouldRunWorkers(env.processRole)) {
+    console.log(`[worker] running (pid=${process.pid})`);
+  }
+}
+
+if (require.main === module) {
+  main().catch((err) => {
+    console.error('Failed to start:', err.message || err);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  createApp,
+  main,
+  startApiServer,
+  shouldRunApi,
+  shouldRunWorkers,
+};

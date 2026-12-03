@@ -1,15 +1,10 @@
 'use strict';
 
-const path = require('path');
-const fs = require('fs');
 const mysql = require('mysql2/promise');
+const { loadEnv, getEnv } = require('./env');
 
-// Load New_node/.env once
-const ENV_PATH = path.join(__dirname, '..', '..', '.env');
-if (!fs.existsSync(ENV_PATH)) {
-  throw new Error(`Missing env file: ${ENV_PATH}`);
-}
-require('dotenv').config({ path: ENV_PATH, override: true });
+// Ensure env is loaded before pool creation (safe if already loaded).
+loadEnv();
 
 function parseConnectionString(value) {
   const normalized = String(value || '').trim().replace(/^['"]|['"]$/g, '');
@@ -55,6 +50,7 @@ function dbFromEnv() {
   };
 }
 
+const env = getEnv();
 const dbConfig = dbFromEnv();
 
 const pool = mysql.createPool({
@@ -64,22 +60,84 @@ const pool = mysql.createPool({
   password: dbConfig.password,
   database: dbConfig.database,
   waitForConnections: true,
-  connectionLimit: Number(process.env.DB_POOL_LIMIT || 25),
-  connectTimeout: Number(process.env.DB_CONNECT_TIMEOUT_MS || 15_000),
+  connectionLimit: env.dbPoolLimit,
+  queueLimit: env.dbQueueLimit,
+  connectTimeout: env.dbConnectTimeoutMs,
   timezone: 'Z',
   ssl: dbConfig.ssl,
   enableKeepAlive: true,
   keepAliveInitialDelay: 10_000,
 });
 
-async function query(sql, params = []) {
-  const [rows] = await pool.execute(sql, params);
-  return rows;
+function isPoolExhaustedError(err) {
+  if (!err) return false;
+  const msg = String(err.message || '');
+  return (
+    err.code === 'ER_CON_COUNT_ERROR' ||
+    /queue limit|no connections available|Pool is closed/i.test(msg)
+  );
 }
 
-/** Run work on a dedicated connection inside BEGIN/COMMIT (ROLLBACK on error). */
+function poolStats() {
+  // mysql2 pool internals (stable enough for ops metrics)
+  const p = pool.pool;
+  return {
+    connectionLimit: env.dbPoolLimit,
+    queueLimit: env.dbQueueLimit,
+    all: p?._allConnections?.length ?? null,
+    free: p?._freeConnections?.length ?? null,
+    queue: p?._connectionQueue?.length ?? null,
+  };
+}
+
+async function query(sql, params = []) {
+  const started = process.hrtime.bigint();
+  try {
+    const [rows] = await pool.execute(sql, params);
+    return rows;
+  } catch (err) {
+    if (isPoolExhaustedError(err)) {
+      const e = new Error('Database temporarily unavailable.');
+      e.status = 503;
+      e.code = 'DB_POOL_EXHAUSTED';
+      throw e;
+    }
+    throw err;
+  } finally {
+    const ms = Number(process.hrtime.bigint() - started) / 1e6;
+    try {
+      const { recordDbQuery } = require('../middlewares/metrics');
+      recordDbQuery(ms);
+    } catch (_) {
+      /* metrics optional during early boot */
+    }
+    if (env.dbQueryLog) {
+      // No SQL text / params logged (may contain PHI).
+      console.log(
+        JSON.stringify({
+          msg: 'db_query',
+          durationMs: Number(ms.toFixed(2)),
+          pool: poolStats(),
+        }),
+      );
+    }
+  }
+}
+
 async function withTransaction(fn) {
-  const connection = await pool.getConnection();
+  let connection;
+  try {
+    connection = await pool.getConnection();
+  } catch (err) {
+    if (isPoolExhaustedError(err)) {
+      const e = new Error('Database temporarily unavailable.');
+      e.status = 503;
+      e.code = 'DB_POOL_EXHAUSTED';
+      throw e;
+    }
+    throw err;
+  }
+
   try {
     await connection.beginTransaction();
     const result = await fn(connection);
@@ -89,7 +147,7 @@ async function withTransaction(fn) {
     try {
       await connection.rollback();
     } catch (_) {
-      /* ignore rollback errors */
+      /* ignore */
     }
     throw err;
   } finally {
@@ -101,7 +159,6 @@ async function ping() {
   await query('SELECT 1 AS ok');
 }
 
-/** Retry startup DB ping through brief Hostinger / network blips. */
 async function pingWithRetry(attempts = 5, delayMs = 2000) {
   let lastErr;
   for (let i = 1; i <= attempts; i += 1) {
@@ -121,4 +178,18 @@ async function pingWithRetry(attempts = 5, delayMs = 2000) {
   throw lastErr;
 }
 
-module.exports = { pool, query, withTransaction, ping, pingWithRetry, dbConfig };
+async function closePool() {
+  await pool.end();
+}
+
+module.exports = {
+  pool,
+  query,
+  withTransaction,
+  ping,
+  pingWithRetry,
+  dbConfig,
+  poolStats,
+  closePool,
+  isPoolExhaustedError,
+};

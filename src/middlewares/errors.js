@@ -1,5 +1,8 @@
 'use strict';
 
+const { randomUUID } = require('crypto');
+const { audit, clientIp } = require('./audit');
+
 class HttpError extends Error {
   constructor(status, message, extra = {}) {
     super(message);
@@ -14,23 +17,83 @@ function asyncHandler(fn) {
   };
 }
 
-function notFound(_req, res) {
-  res.status(404).json({ message: 'Not found.' });
+function requestIdMiddleware(req, res, next) {
+  const incoming = String(req.headers['x-request-id'] || '').trim();
+  req.id = incoming && incoming.length <= 64 ? incoming : randomUUID();
+  res.setHeader('X-Request-ID', req.id);
+  next();
 }
 
-function errorHandler(err, _req, res, _next) {
-  const status = err.status || err.statusCode || 500;
-  const body = {
-    message: err.message || 'Internal server error.',
-    ...(err.extra || {}),
-  };
-  if (status >= 500) {
-    console.error('[ERROR]', err);
-    if (process.env.NODE_ENV === 'production') {
-      body.message = 'Internal server error.';
-    }
+function notFound(req, res) {
+  res.status(404).json({
+    message: 'Not found.',
+    requestId: req.id,
+  });
+}
+
+function sanitizeMessage(err, status, isProd) {
+  if (status >= 500 && isProd) return 'Internal server error.';
+
+  const msg = String(err.message || 'Internal server error.');
+  // Strip common driver / SQL leakage even in non-500 cases.
+  if (/ER_|SQL|ECONNREFUSED|ENOENT|Sequelize|mysql/i.test(msg) && isProd) {
+    return status >= 500 ? 'Internal server error.' : 'Request failed.';
   }
+  return msg;
+}
+
+function errorHandler(err, req, res, _next) {
+  if (err && err.message && /cors/i.test(err.message)) {
+    return res.status(403).json({
+      message: 'Origin not allowed.',
+      requestId: req.id,
+    });
+  }
+
+  const status = err.status || err.statusCode || 500;
+  const isProd = process.env.NODE_ENV === 'production';
+
+  const body = {
+    message: sanitizeMessage(err, status, isProd),
+    requestId: req.id,
+  };
+
+  if (err.code === 'DB_POOL_EXHAUSTED' || status === 503) {
+    body.code = 'DB_POOL_EXHAUSTED';
+    res.setHeader('Retry-After', '2');
+  }
+
+  if (err.extra && status < 500 && !isProd) {
+    Object.assign(body, err.extra);
+  } else if (err.extra && status < 500 && isProd) {
+    if (err.extra.code) body.code = err.extra.code;
+  }
+
+  if (status === 401 || status === 403) {
+    audit('authz_denied', {
+      ip: clientIp(req),
+      path: req.path,
+      method: req.method,
+      status,
+      requestId: req.id,
+      userId: req.user?.sub || null,
+    });
+  }
+
+  if (status >= 500) {
+    console.error('[ERROR]', {
+      requestId: req.id,
+      message: err.message || err,
+    });
+  }
+
   res.status(status).json(body);
 }
 
-module.exports = { HttpError, asyncHandler, notFound, errorHandler };
+module.exports = {
+  HttpError,
+  asyncHandler,
+  notFound,
+  errorHandler,
+  requestIdMiddleware,
+};

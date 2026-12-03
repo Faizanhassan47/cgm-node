@@ -3,6 +3,7 @@
 const jwt = require('jsonwebtoken');
 const { query } = require('../config/db');
 const { HttpError } = require('./errors');
+const { audit, clientIp } = require('./audit');
 
 function jwtOptions() {
   const secret = process.env.JWT_SECRET;
@@ -70,11 +71,15 @@ function verifyToken(token) {
 function requireAuth(req, _res, next) {
   const header = req.headers.authorization || '';
   const token = header.replace(/^Bearer\s+/i, '').trim();
-  if (!token) return next(new HttpError(401, 'Unauthorized.'));
+  if (!token) {
+    audit('auth_missing_token', { ip: clientIp(req), path: req.path });
+    return next(new HttpError(401, 'Unauthorized.'));
+  }
 
   try {
     const payload = verifyToken(token);
     if (payload.token_type === 'refresh') {
+      audit('auth_refresh_as_access', { ip: clientIp(req), path: req.path });
       return next(new HttpError(401, 'Invalid access token.'));
     }
     req.user = {
@@ -85,8 +90,20 @@ function requireAuth(req, _res, next) {
     };
     return next();
   } catch {
+    audit('auth_invalid_token', { ip: clientIp(req), path: req.path });
     return next(new HttpError(401, 'Invalid or expired token.'));
   }
+}
+
+/** Resource-level guard: ensure route param resource belongs to the caller. */
+function requireSelfParam(paramName = 'userId') {
+  return (req, _res, next) => {
+    const target = Number(req.params[paramName]);
+    if (!Number.isFinite(target) || target !== Number(req.user.sub)) {
+      return next(new HttpError(403, 'Forbidden.'));
+    }
+    return next();
+  };
 }
 
 async function requireActiveUser(req, _res, next) {
@@ -116,5 +133,6 @@ module.exports = {
   verifyToken,
   requireAuth,
   requireActiveUser,
+  requireSelfParam,
   jwtOptions,
 };

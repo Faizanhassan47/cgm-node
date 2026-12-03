@@ -3,10 +3,25 @@
   "version": "1.0.0",
   "private": true,
   "description": "Function-based CGM API (Express + Socket.IO + MySQL)",
-  "main": "server.js",
+  "main": "src/app.js",
   "scripts": {
-    "start": "node server.js",
-    "dev": "node --watch --watch-path=server.js --watch-path=src server.js"
+    "start": "node src/app.js",
+    "start:api": "node src/api.js",
+    "start:worker": "node src/worker.js",
+    "start:cluster": "node src/cluster.js",
+    "dev": "nodemon src/app.js",
+    "dev:api": "nodemon src/api.js",
+    "dev:worker": "nodemon src/worker.js",
+    "benchmark": "node tests/performance/health.benchmark.js",
+    "bench:health": "node tests/performance/health.benchmark.js",
+    "bench:auth": "node tests/performance/auth.benchmark.js",
+    "bench:glucose-write": "node tests/performance/glucose-write.benchmark.js",
+    "bench:glucose-read": "node tests/performance/glucose-read.benchmark.js",
+    "bench:websocket": "node tests/performance/websocket.benchmark.js",
+    "bench:mixed": "node tests/performance/mixed-workload.benchmark.js",
+    "bench:stress": "node tests/performance/stress.benchmark.js",
+    "bench:all": "node tests/performance/health.benchmark.js && node tests/performance/auth.benchmark.js && node tests/performance/glucose-write.benchmark.js && node tests/performance/glucose-read.benchmark.js && node tests/performance/mixed-workload.benchmark.js",
+    "profile:loop": "node tests/performance/profile-event-loop.js"
   },
   "engines": {
     "node": ">=18"
@@ -14,14 +29,26 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1184.0",
     "@aws-sdk/s3-request-presigner": "^3.1184.0",
+    "@socket.io/cluster-adapter": "^0.3.0",
+    "@socket.io/sticky": "^2.0.1",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
+    "express-rate-limit": "^8.7.5",
+    "express-validator": "^7.3.2",
     "firebase-admin": "^13.10.0",
+    "helmet": "^8.3.0",
+    "hpp": "^0.2.3",
     "jsonwebtoken": "^9.0.2",
     "multer": "^1.4.5-lts.2",
     "mysql2": "^3.12.0",
     "nodemailer": "^6.10.1",
+    "pino": "^10.4.0",
+    "pino-http": "^11.0.0",
     "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "autocannon": "^9.0.0",
+    "nodemon": "^3.1.14"
   }
 }

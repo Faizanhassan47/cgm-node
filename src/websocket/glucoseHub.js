@@ -1,11 +1,15 @@
 'use strict';
 
+const http = require('http');
 const { Server } = require('socket.io');
 const { verifyToken } = require('../middlewares/auth');
+const { corsOriginChecker } = require('../middlewares/cors');
+const { audit } = require('../middlewares/audit');
 const { query } = require('../config/db');
 
 /** @type {import('socket.io').Namespace | null} */
 let ioNamespace = null;
+let activeConnections = 0;
 
 function userRoom(userId) {
   return `user_${userId}`;
@@ -13,6 +17,10 @@ function userRoom(userId) {
 
 function familyRoom(familyId) {
   return `family_${familyId}`;
+}
+
+function getActiveConnectionCount() {
+  return activeConnections;
 }
 
 /**
@@ -25,12 +33,17 @@ function familyRoom(familyId) {
  * Client -> server:
  *   JoinFamily            - join family_{id} room
  */
-function attachGlucoseHub(httpServer, corsOrigins) {
+function attachGlucoseHub(httpServer, _corsOrigins) {
   const io = new Server(httpServer, {
     cors: {
-      origin: corsOrigins.includes('*') ? true : corsOrigins,
+      origin: corsOriginChecker(),
       credentials: true,
     },
+    // Bound per-message buffer to reduce slow-client memory pressure.
+    maxHttpBufferSize: Number(process.env.WS_MAX_HTTP_BUFFER || 1e5),
+    pingInterval: Number(process.env.WS_PING_INTERVAL_MS || 25_000),
+    pingTimeout: Number(process.env.WS_PING_TIMEOUT_MS || 20_000),
+    perMessageDeflate: false,
   });
 
   const nsp = io.of('/hubs/glucose');
@@ -46,35 +59,50 @@ function attachGlucoseHub(httpServer, corsOrigins) {
       )
         .replace(/^Bearer\s+/i, '')
         .trim();
-      if (!raw) return next(new Error('Unauthorized'));
+      if (!raw) {
+        audit('ws_auth_missing_token', { id: socket.id });
+        return next(new Error('Unauthorized'));
+      }
 
       const payload = verifyToken(raw);
-      if (payload.token_type === 'refresh') return next(new Error('Unauthorized'));
+      if (payload.token_type === 'refresh') {
+        audit('ws_auth_refresh_as_access', { id: socket.id });
+        return next(new Error('Unauthorized'));
+      }
 
       const userId = Number(payload.sub);
       const rows = await query(
         'SELECT Id, IsActive, TokenVersion FROM Users WHERE Id=?',
         [userId],
       );
-      if (!rows.length || !rows[0].IsActive) return next(new Error('Unauthorized'));
+      if (!rows.length || !rows[0].IsActive) {
+        audit('ws_auth_inactive', { userId });
+        return next(new Error('Unauthorized'));
+      }
       if (
         payload.token_version != null &&
         Number(rows[0].TokenVersion) !== Number(payload.token_version)
       ) {
+        audit('ws_auth_token_version', { userId });
         return next(new Error('Unauthorized'));
       }
 
       socket.data.userId = userId;
       return next();
     } catch {
+      audit('ws_auth_invalid_token', { id: socket.id });
       return next(new Error('Unauthorized'));
     }
   });
 
   nsp.on('connection', async (socket) => {
     const userId = Number(socket.data.userId);
+    activeConnections += 1;
+    socket.on('disconnect', () => {
+      activeConnections = Math.max(0, activeConnections - 1);
+    });
+
     await socket.join(userRoom(userId));
-    console.log(`[WS] user ${userId} connected (${userRoom(userId)})`);
 
     try {
       const families = await query(
@@ -95,7 +123,9 @@ function attachGlucoseHub(httpServer, corsOrigins) {
       try {
         const id = Number(familyId);
         if (!userId || !id) {
-          if (typeof ack === 'function') ack({ error: 'Unauthorized or invalid family ID' });
+          if (typeof ack === 'function') {
+            ack({ error: 'Unauthorized or invalid family ID' });
+          }
           return;
         }
 
@@ -108,7 +138,10 @@ function attachGlucoseHub(httpServer, corsOrigins) {
         );
         if (!allowed.length) {
           if (typeof ack === 'function') {
-            ack({ error: 'Forbidden: You are not an active member of this family circle.' });
+            ack({
+              error:
+                'Forbidden: You are not an active member of this family circle.',
+            });
           }
           return;
         }
@@ -116,37 +149,102 @@ function attachGlucoseHub(httpServer, corsOrigins) {
         await socket.join(familyRoom(id));
         if (typeof ack === 'function') ack({ joined: id });
       } catch (err) {
-        if (typeof ack === 'function') ack({ error: err.message || 'Join failed' });
+        if (typeof ack === 'function') {
+          ack({ error: err.message || 'Join failed' });
+        }
       }
-    });
-
-    socket.on('disconnect', () => {
-      console.log(`[WS] user ${userId} disconnected`);
     });
   });
 
-  console.log('[WS] /hubs/glucose ready');
   return io;
 }
 
+function bridgeUrl() {
+  return String(process.env.WS_BRIDGE_URL || '').trim().replace(/\/$/, '');
+}
+
+function bridgeToken() {
+  return String(process.env.INTERNAL_API_TOKEN || '').trim();
+}
+
+/**
+ * When this process has no Socket.IO namespace (worker-only), forward to the API
+ * via an authenticated internal HTTP bridge. No Redis required.
+ */
+function bridgePublish(event, body) {
+  const base = bridgeUrl();
+  const token = bridgeToken();
+  if (!base || !token) return;
+
+  const payload = Buffer.from(JSON.stringify({ event, ...body }));
+  const url = new URL(`${base}/internal/ws/publish`);
+  const req = http.request(
+    {
+      protocol: url.protocol,
+      hostname: url.hostname,
+      port: url.port || (url.protocol === 'https:' ? 443 : 80),
+      path: url.pathname,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': payload.length,
+        Authorization: `Bearer ${token}`,
+      },
+      timeout: 2_000,
+    },
+    (res) => {
+      res.resume();
+    },
+  );
+  req.on('error', (err) => {
+    console.warn('[WS] bridge publish failed:', err.message || err);
+  });
+  req.write(payload);
+  req.end();
+}
+
 function publishGlucoseUpdate(familyIds, payload) {
-  if (!ioNamespace) return;
-  for (const id of familyIds || []) {
-    if (id == null) continue;
-    ioNamespace.to(familyRoom(id)).emit('ReceiveGlucoseUpdate', payload);
+  if (ioNamespace) {
+    for (const id of familyIds || []) {
+      if (id == null) continue;
+      ioNamespace.to(familyRoom(id)).emit('ReceiveGlucoseUpdate', payload);
+    }
+    return;
   }
+  bridgePublish('ReceiveGlucoseUpdate', { familyIds, payload });
 }
 
 function publishNotification(userIds, payload) {
-  if (!ioNamespace) return;
-  const unique = [...new Set((userIds || []).map(Number).filter((id) => id > 0))];
-  for (const id of unique) {
-    ioNamespace.to(userRoom(id)).emit('ReceiveNotification', payload);
+  const unique = [
+    ...new Set((userIds || []).map(Number).filter((id) => id > 0)),
+  ];
+  if (ioNamespace) {
+    for (const id of unique) {
+      ioNamespace.to(userRoom(id)).emit('ReceiveNotification', payload);
+    }
+    return;
   }
+  bridgePublish('ReceiveNotification', { userIds: unique, payload });
+}
+
+/** Apply a bridged publish on the API process that owns Socket.IO. */
+function applyBridgedPublish({ event, familyIds, userIds, payload }) {
+  if (!ioNamespace || !payload) return false;
+  if (event === 'ReceiveGlucoseUpdate') {
+    publishGlucoseUpdate(familyIds, payload);
+    return true;
+  }
+  if (event === 'ReceiveNotification') {
+    publishNotification(userIds, payload);
+    return true;
+  }
+  return false;
 }
 
 module.exports = {
   attachGlucoseHub,
   publishGlucoseUpdate,
   publishNotification,
+  applyBridgedPublish,
+  getActiveConnectionCount,
 };

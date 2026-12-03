@@ -70,7 +70,6 @@ function initFirebase() {
     if (!adcExists) {
       initError =
         'No Firebase credentials. Put serviceAccountKey.json in New_node/ OR run: gcloud auth application-default login';
-      console.warn(`[FCM] ${initError}`);
       return null;
     }
 
@@ -79,11 +78,9 @@ function initFirebase() {
       projectId,
     });
     messaging = admin.messaging();
-    console.log(`[FCM] Firebase Admin ready (project=${projectId}, ADC)`);
     return messaging;
   } catch (err) {
     initError = err.message || String(err);
-    console.warn(`[FCM] Init failed: ${initError}`);
     messaging = null;
     return null;
   }
