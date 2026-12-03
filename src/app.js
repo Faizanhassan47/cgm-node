@@ -1,3 +1,4 @@
+
 'use strict';
 
 const express = require('express');
@@ -20,6 +21,67 @@ function createApp() {
   const app = express();
 
   app.set('trust proxy', 1);
+
+  // Global API Request and Response Logger
+  app.use((req, res, next) => {
+    const startTime = Date.now();
+    const endpoint = req.path;
+    const method = req.method;
+
+    const logBodies =
+      process.env.NODE_ENV !== 'production' &&
+      process.env.API_LOG_BODY === 'true';
+
+    let responseBody;
+
+    const originalJson = res.json;
+
+    res.json = function (body) {
+      if (logBodies) {
+        responseBody = body;
+      }
+
+      return originalJson.call(this, body);
+    };
+
+    console.log('\n========== API REQUEST ==========');
+    console.log('Timestamp:', new Date().toISOString());
+    console.log('Method:', method);
+    console.log('Endpoint:', endpoint);
+
+    res.on('finish', () => {
+      const duration = Date.now() - startTime;
+
+      console.log('\n========== API RESPONSE =========');
+      console.log('Timestamp:', new Date().toISOString());
+      console.log('Method:', method);
+      console.log('Endpoint:', endpoint);
+      console.log('Status Code:', res.statusCode);
+      console.log('Execution Time:', `${duration}ms`);
+
+      if (logBodies) {
+        console.log('Query Parameters:', req.query);
+        console.log('Request Body:', req.body);
+        console.log(
+          'Response Body:',
+          JSON.stringify(responseBody, null, 2)
+        );
+      }
+
+      console.log('=================================\n');
+    });
+
+    res.on('close', () => {
+      if (!res.writableFinished) {
+        console.warn(
+          `[API ABORTED] ${method} ${endpoint}`
+        );
+      }
+    });
+
+    next();
+  });
+
   app.use(corsMiddleware());
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ extended: true }));
@@ -42,6 +104,7 @@ function createApp() {
 
   app.use(notFound);
   app.use(errorHandler);
+
   return app;
 }
 

@@ -107,7 +107,13 @@ async function upsertPendingSignup(params) {
     ],
   );
   logOtp('email-verify', email, otp);
-  void sendVerificationOtp(params.fullName.trim(), email, otp);
+  // Await so node --watch / process exit cannot kill the SMTP send mid-flight.
+  const sent = await sendVerificationOtp(params.fullName.trim(), email, otp);
+  if (!sent) {
+    console.warn(
+      `[AUTH] Verification email was not delivered to ${email}. OTP is still valid (see log above).`,
+    );
+  }
   return otp;
 }
 
@@ -258,7 +264,12 @@ async function resendVerification(body) {
         [user.Id, email, token, otp],
       );
       logOtp('email-verify', email, otp);
-      void sendVerificationOtp(user.FullName, email, otp);
+      const sent = await sendVerificationOtp(user.FullName, email, otp);
+      if (!sent) {
+        console.warn(
+          `[AUTH] Verification email was not delivered to ${email}. OTP is still valid (see log above).`,
+        );
+      }
     }
   }
   return {
@@ -393,7 +404,12 @@ async function forgot(body) {
       [user.Id, email, token, otp],
     );
     logOtp('password-reset', email, otp);
-    void sendPasswordResetOtp(email, otp);
+    const sent = await sendPasswordResetOtp(email, otp);
+    if (!sent) {
+      console.warn(
+        `[AUTH] Password-reset email was not delivered to ${email}. OTP is still valid (see log above).`,
+      );
+    }
   }
   return {
     success: true,

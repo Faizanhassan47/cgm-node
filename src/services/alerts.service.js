@@ -1,8 +1,61 @@
 'use strict';
 
-const { query } = require('../config/db');
+const { query, withTransaction } = require('../config/db');
 const { HttpError } = require('../middlewares/errors');
 const { publishNotification } = require('../websocket/glucoseHub');
+
+/** Cap parallel alert writers so concurrent mark-read / rule edits don't exhaust the pool. */
+const WRITE_CONCURRENCY = Math.max(
+  1,
+  Number(process.env.ALERTS_WRITE_CONCURRENCY || 8),
+);
+const userQueues = new Map(); // userId -> Promise chain
+let activeWriters = 0;
+const writerWaiters = [];
+
+function acquireWriteSlot() {
+  if (activeWriters < WRITE_CONCURRENCY) {
+    activeWriters += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    writerWaiters.push(resolve);
+  });
+}
+
+function releaseWriteSlot() {
+  const next = writerWaiters.shift();
+  if (next) {
+    next();
+    return;
+  }
+  activeWriters -= 1;
+}
+
+/**
+ * Serialize writes per user and limit global concurrency.
+ * Same-user mutations run one-at-a-time; different users share a pool of slots.
+ */
+function enqueueUserWrite(userId, work) {
+  const key = String(userId);
+  const prev = userQueues.get(key) || Promise.resolve();
+  const run = prev
+    .catch(() => {})
+    .then(async () => {
+      await acquireWriteSlot();
+      try {
+        return await work();
+      } finally {
+        releaseWriteSlot();
+      }
+    });
+  const tail = run.catch(() => {});
+  userQueues.set(key, tail);
+  tail.finally(() => {
+    if (userQueues.get(key) === tail) userQueues.delete(key);
+  });
+  return run;
+}
 
 async function ensureClearTable() {
   // Table is expected to already exist in the shared DB.
@@ -75,18 +128,36 @@ async function listAlerts(userId, queryParams) {
 
 async function markRead(userId, rawId) {
   const alertId = parseAlertId(rawId);
-  const result = await query(
-    'UPDATE AlertRecipients SET IsRead=1, ReadAt=UTC_TIMESTAMP() WHERE AlertId=? AND UserId=?',
-    [alertId, userId],
+
+  await enqueueUserWrite(userId, () =>
+    withTransaction(async (connection) => {
+      const [recipients] = await connection.execute(
+        'SELECT AlertId FROM AlertRecipients WHERE AlertId=? AND UserId=? FOR UPDATE',
+        [alertId, userId],
+      );
+
+      if (recipients.length) {
+        await connection.execute(
+          'UPDATE AlertRecipients SET IsRead=1, ReadAt=UTC_TIMESTAMP() WHERE AlertId=? AND UserId=?',
+          [alertId, userId],
+        );
+        return;
+      }
+
+      // Fallback: mark patient-owned alert (row lock first).
+      const [owned] = await connection.execute(
+        'SELECT Id FROM Alerts WHERE Id=? AND UserId=? FOR UPDATE',
+        [alertId, userId],
+      );
+      if (!owned.length) throw new HttpError(404, 'Alert not found.');
+
+      await connection.execute('UPDATE Alerts SET IsRead=1 WHERE Id=? AND UserId=?', [
+        alertId,
+        userId,
+      ]);
+    }),
   );
-  if (!result.affectedRows) {
-    // Fallback: mark patient-owned alert
-    const own = await query(
-      'UPDATE Alerts SET IsRead=1 WHERE Id=? AND UserId=?',
-      [alertId, userId],
-    );
-    if (!own.affectedRows) throw new HttpError(404, 'Alert not found.');
-  }
+
   publishNotification([userId], {
     id: `alert:${alertId}`,
     alertId,
@@ -102,11 +173,22 @@ async function markRead(userId, rawId) {
 
 async function clearHistory(userId) {
   await ensureClearTable();
-  await query(
-    `INSERT INTO UserAlertClears (UserId, ClearedAt) VALUES (?, UTC_TIMESTAMP())
-     ON DUPLICATE KEY UPDATE ClearedAt=UTC_TIMESTAMP()`,
-    [userId],
+
+  await enqueueUserWrite(userId, () =>
+    withTransaction(async (connection) => {
+      // Lock existing clear row when present so concurrent clears don't race.
+      await connection.execute(
+        'SELECT UserId FROM UserAlertClears WHERE UserId=? FOR UPDATE',
+        [userId],
+      );
+      await connection.execute(
+        `INSERT INTO UserAlertClears (UserId, ClearedAt) VALUES (?, UTC_TIMESTAMP())
+         ON DUPLICATE KEY UPDATE ClearedAt=UTC_TIMESTAMP()`,
+        [userId],
+      );
+    }),
   );
+
   publishNotification([userId], {
     id: `alerts:cleared:${userId}:${Date.now()}`,
     type: 'alerts_cleared',
@@ -130,26 +212,31 @@ async function createRule(userId, body) {
   ) {
     throw new HttpError(400, 'Minimum value cannot exceed maximum value.');
   }
-  const result = await query(
-    `INSERT INTO AlertRules(UserId,AlertType,MinimumValue,MaximumValue,DurationMinutes,Enabled,CreatedAt)
-     VALUES(?,?,?,?,?,?,UTC_TIMESTAMP())`,
-    [
-      userId,
-      String(body.alertType || '').trim(),
-      body.minimumValue ?? null,
-      body.maximumValue ?? null,
-      body.durationMinutes ?? 15,
-      body.enabled === false ? 0 : 1,
-    ],
+
+  return enqueueUserWrite(userId, () =>
+    withTransaction(async (connection) => {
+      const [result] = await connection.execute(
+        `INSERT INTO AlertRules(UserId,AlertType,MinimumValue,MaximumValue,DurationMinutes,Enabled,CreatedAt)
+         VALUES(?,?,?,?,?,?,UTC_TIMESTAMP())`,
+        [
+          userId,
+          String(body.alertType || '').trim(),
+          body.minimumValue ?? null,
+          body.maximumValue ?? null,
+          body.durationMinutes ?? 15,
+          body.enabled === false ? 0 : 1,
+        ],
+      );
+      const [rows] = await connection.execute(
+        'SELECT * FROM AlertRules WHERE Id=? LIMIT 1',
+        [result.insertId],
+      );
+      return rows[0];
+    }),
   );
-  const rows = await query('SELECT * FROM AlertRules WHERE Id=? LIMIT 1', [result.insertId]);
-  return rows[0];
 }
 
 async function updateRule(userId, id, body) {
-  const rows = await query('SELECT UserId FROM AlertRules WHERE Id=? LIMIT 1', [id]);
-  if (!rows.length) throw new HttpError(404, 'Rule not found.');
-  if (Number(rows[0].UserId) !== Number(userId)) throw new HttpError(403, 'Forbidden.');
   if (
     body.minimumValue != null &&
     body.maximumValue != null &&
@@ -157,25 +244,52 @@ async function updateRule(userId, id, body) {
   ) {
     throw new HttpError(400, 'Minimum value cannot exceed maximum value.');
   }
-  await query(
-    `UPDATE AlertRules SET AlertType=?, MinimumValue=?, MaximumValue=?, DurationMinutes=?, Enabled=?
-     WHERE Id=?`,
-    [
-      String(body.alertType || '').trim(),
-      body.minimumValue ?? null,
-      body.maximumValue ?? null,
-      body.durationMinutes ?? 15,
-      body.enabled === false ? 0 : 1,
-      id,
-    ],
+
+  return enqueueUserWrite(userId, () =>
+    withTransaction(async (connection) => {
+      const [rows] = await connection.execute(
+        'SELECT UserId FROM AlertRules WHERE Id=? FOR UPDATE',
+        [id],
+      );
+      if (!rows.length) throw new HttpError(404, 'Rule not found.');
+      if (Number(rows[0].UserId) !== Number(userId)) throw new HttpError(403, 'Forbidden.');
+
+      await connection.execute(
+        `UPDATE AlertRules SET AlertType=?, MinimumValue=?, MaximumValue=?, DurationMinutes=?, Enabled=?
+         WHERE Id=?`,
+        [
+          String(body.alertType || '').trim(),
+          body.minimumValue ?? null,
+          body.maximumValue ?? null,
+          body.durationMinutes ?? 15,
+          body.enabled === false ? 0 : 1,
+          id,
+        ],
+      );
+      const [updated] = await connection.execute(
+        'SELECT * FROM AlertRules WHERE Id=? LIMIT 1',
+        [id],
+      );
+      return updated[0];
+    }),
   );
-  const updated = await query('SELECT * FROM AlertRules WHERE Id=? LIMIT 1', [id]);
-  return updated[0];
 }
 
 async function deleteRule(userId, id) {
-  const result = await query('DELETE FROM AlertRules WHERE Id=? AND UserId=?', [id, userId]);
-  if (!result.affectedRows) throw new HttpError(404, 'Rule not found.');
+  await enqueueUserWrite(userId, () =>
+    withTransaction(async (connection) => {
+      const [rows] = await connection.execute(
+        'SELECT Id FROM AlertRules WHERE Id=? AND UserId=? FOR UPDATE',
+        [id, userId],
+      );
+      if (!rows.length) throw new HttpError(404, 'Rule not found.');
+
+      await connection.execute('DELETE FROM AlertRules WHERE Id=? AND UserId=?', [
+        id,
+        userId,
+      ]);
+    }),
+  );
 }
 
 module.exports = {

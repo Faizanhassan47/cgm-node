@@ -77,6 +77,26 @@ async function query(sql, params = []) {
   return rows;
 }
 
+/** Run work on a dedicated connection inside BEGIN/COMMIT (ROLLBACK on error). */
+async function withTransaction(fn) {
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const result = await fn(connection);
+    await connection.commit();
+    return result;
+  } catch (err) {
+    try {
+      await connection.rollback();
+    } catch (_) {
+      /* ignore rollback errors */
+    }
+    throw err;
+  } finally {
+    connection.release();
+  }
+}
+
 async function ping() {
   await query('SELECT 1 AS ok');
 }
@@ -101,4 +121,4 @@ async function pingWithRetry(attempts = 5, delayMs = 2000) {
   throw lastErr;
 }
 
-module.exports = { pool, query, ping, pingWithRetry, dbConfig };
+module.exports = { pool, query, withTransaction, ping, pingWithRetry, dbConfig };

@@ -1,12 +1,67 @@
 'use strict';
 
-const { query } = require('../config/db');
+const { pool, query, withTransaction } = require('../config/db');
 const { HttpError } = require('../middlewares/errors');
 const {
   publishGlucoseUpdate,
   publishNotification,
 } = require('../websocket/glucoseHub');
 const pushService = require('./push.service');
+
+/** Cap parallel DB writers so 1000 concurrent posts don't exhaust the pool. */
+const WRITE_CONCURRENCY = Math.max(
+  1,
+  Number(process.env.GLUCOSE_WRITE_CONCURRENCY || 8),
+);
+const sensorQueues = new Map(); // sensorId -> Promise chain
+let activeWriters = 0;
+const writerWaiters = [];
+
+function acquireWriteSlot() {
+  if (activeWriters < WRITE_CONCURRENCY) {
+    activeWriters += 1;
+    return Promise.resolve();
+  }
+  // Waiter inherits the released slot (no extra increment).
+  return new Promise((resolve) => {
+    writerWaiters.push(resolve);
+  });
+}
+
+function releaseWriteSlot() {
+  const next = writerWaiters.shift();
+  if (next) {
+    next();
+    return;
+  }
+  activeWriters -= 1;
+}
+
+/**
+ * Serialize writes per sensor and limit global concurrency.
+ * Same-sensor posts run one-at-a-time; different sensors share a pool of slots.
+ */
+function enqueueSensorWrite(sensorId, work) {
+  const key = String(sensorId);
+  const prev = sensorQueues.get(key) || Promise.resolve();
+  const run = prev
+    .catch(() => {})
+    .then(async () => {
+      await acquireWriteSlot();
+      try {
+        return await work();
+      } finally {
+        releaseWriteSlot();
+      }
+    });
+  // Keep the chain alive without swallowing the caller's rejection.
+  const tail = run.catch(() => {});
+  sensorQueues.set(key, tail);
+  tail.finally(() => {
+    if (sensorQueues.get(key) === tail) sensorQueues.delete(key);
+  });
+  return run;
+}
 
 function exactSecond(value) {
   const d = new Date(value);
@@ -56,15 +111,24 @@ function validateReading(sensor, dto) {
   return null;
 }
 
-async function upsertReading(userId, sensor, dto) {
+async function upsertReadingOnConnection(connection, userId, sensor, dto) {
   const measurementTime = exactSecond(dto.measurementTime);
   const mt = toMysqlDatetime(measurementTime);
   const receivedAt = dto.receivedAt
     ? toMysqlDatetime(exactSecond(dto.receivedAt))
     : null;
 
+  // Row lock — serialize LastReadingAt / sensor state for this sensor.
+  const [locked] = await connection.execute(
+    'SELECT Id, LastReadingAt FROM Sensors WHERE Id=? FOR UPDATE',
+    [sensor.Id],
+  );
+  if (!locked.length) {
+    throw new HttpError(404, 'Sensor not found.');
+  }
+
   // Atomic upsert — handles retries / concurrent posts for the same (SensorId, MeasurementTime).
-  await query(
+  await connection.execute(
     `INSERT INTO GlucoseMeasurements(
       SensorId,MeasurementTime,UserId,DeviceId,SequenceNumber,GlucoseValue,
       BatteryVoltageMv,DeviceTemperatureC,WE1CurrentNa,IsSynced,CreatedAt,ReceivedAt,Source
@@ -93,12 +157,21 @@ async function upsertReading(userId, sensor, dto) {
     ],
   );
 
-  const last = sensor.LastReadingAt ? new Date(sensor.LastReadingAt) : null;
+  const last = locked[0].LastReadingAt ? new Date(locked[0].LastReadingAt) : null;
   if (!last || measurementTime > last) {
-    await query('UPDATE Sensors SET LastReadingAt=? WHERE Id=?', [mt, sensor.Id]);
+    await connection.execute('UPDATE Sensors SET LastReadingAt=? WHERE Id=?', [
+      mt,
+      sensor.Id,
+    ]);
   }
 
   return measurementTime;
+}
+
+async function upsertReading(userId, sensor, dto) {
+  return withTransaction((connection) =>
+    upsertReadingOnConnection(connection, userId, sensor, dto),
+  );
 }
 
 async function familyIdsForUser(userId) {
@@ -132,49 +205,71 @@ async function maybeCreateAlert(userId, sensorId, value, time) {
   else if (v > high) hit = { type: 'HighGlucose', title: 'High glucose', severity: 'Warning' };
   if (!hit) return null;
 
-  const recent = await query(
-    `SELECT Id FROM Alerts
-     WHERE UserId=? AND AlertType=? AND AlertTime>=? AND AlertTime<=?
-     ORDER BY AlertTime DESC LIMIT 1`,
-    [userId, hit.type, toMysqlDatetime(new Date(time.getTime() - 15 * 60_000)), toMysqlDatetime(time)],
-  );
-  if (recent.length) return hit;
-
-  const message = `${hit.title}: ${v} mg/dL`;
-  const result = await query(
-    `INSERT INTO Alerts(UserId,SensorId,AlertType,Title,Message,GlucoseValue,GlucoseUnit,Severity,IsRead,AlertTime,CreatedAt)
-     VALUES(?,?,?,?,?,?, 'mg/dL',?,0,?,UTC_TIMESTAMP())`,
-    [userId, sensorId, hit.type, hit.title, message, v, hit.severity, toMysqlDatetime(time)],
-  );
-  const alertId = result.insertId;
-  const recipientIds = new Set([userId]);
-
-  await query(
-    'INSERT INTO AlertRecipients(AlertId,UserId,IsRead,CreatedAt) VALUES(?,?,0,UTC_TIMESTAMP())',
-    [alertId, userId],
-  );
-
-  // Family recipients with ReceiveAlerts
-  const recipients = await query(
-    `SELECT DISTINCT m.UserId AS UserId FROM FamilyMembers m
-     WHERE m.FamilyId IN (
-       SELECT Id FROM Families WHERE OwnerUserId=? AND IsActive=1
-       UNION SELECT FamilyId FROM FamilyMembers WHERE UserId=? AND Status='Active'
-     ) AND m.Status='Active' AND COALESCE(m.ReceiveAlerts,1)=1`,
-    [userId, userId],
-  );
-  for (const r of recipients) {
-    const uid = Number(r.UserId);
-    if (uid && uid !== userId) {
-      recipientIds.add(uid);
-      await query(
-        'INSERT INTO AlertRecipients(AlertId,UserId,IsRead,CreatedAt) VALUES(?,?,0,UTC_TIMESTAMP())',
-        [alertId, uid],
+  // Dedup + insert under a user-scoped lock (held until after COMMIT).
+  const lockName = `cgm:alert:${userId}`;
+  const connection = await pool.getConnection();
+  try {
+    await connection.execute('SELECT GET_LOCK(?, 5) AS got', [lockName]);
+    await connection.beginTransaction();
+    try {
+      const [recent] = await connection.execute(
+        `SELECT Id FROM Alerts
+         WHERE UserId=? AND AlertType=? AND AlertTime>=? AND AlertTime<=?
+         ORDER BY AlertTime DESC LIMIT 1`,
+        [userId, hit.type, toMysqlDatetime(new Date(time.getTime() - 15 * 60_000)), toMysqlDatetime(time)],
       );
-    }
-  }
+      if (recent.length) {
+        await connection.commit();
+        return hit;
+      }
 
-  return { ...hit, alertId, value: v, recipientIds: [...recipientIds] };
+      const message = `${hit.title}: ${v} mg/dL`;
+      const [result] = await connection.execute(
+        `INSERT INTO Alerts(UserId,SensorId,AlertType,Title,Message,GlucoseValue,GlucoseUnit,Severity,IsRead,AlertTime,CreatedAt)
+         VALUES(?,?,?,?,?,?, 'mg/dL',?,0,?,UTC_TIMESTAMP())`,
+        [userId, sensorId, hit.type, hit.title, message, v, hit.severity, toMysqlDatetime(time)],
+      );
+      const alertId = result.insertId;
+      const recipientIds = new Set([userId]);
+
+      await connection.execute(
+        'INSERT INTO AlertRecipients(AlertId,UserId,IsRead,CreatedAt) VALUES(?,?,0,UTC_TIMESTAMP())',
+        [alertId, userId],
+      );
+
+      const [recipients] = await connection.execute(
+        `SELECT DISTINCT m.UserId AS UserId FROM FamilyMembers m
+         WHERE m.FamilyId IN (
+           SELECT Id FROM Families WHERE OwnerUserId=? AND IsActive=1
+           UNION SELECT FamilyId FROM FamilyMembers WHERE UserId=? AND Status='Active'
+         ) AND m.Status='Active' AND COALESCE(m.ReceiveAlerts,1)=1`,
+        [userId, userId],
+      );
+      for (const r of recipients) {
+        const uid = Number(r.UserId);
+        if (uid && uid !== userId) {
+          recipientIds.add(uid);
+          await connection.execute(
+            'INSERT INTO AlertRecipients(AlertId,UserId,IsRead,CreatedAt) VALUES(?,?,0,UTC_TIMESTAMP())',
+            [alertId, uid],
+          );
+        }
+      }
+
+      await connection.commit();
+      return { ...hit, alertId, value: v, recipientIds: [...recipientIds] };
+    } catch (err) {
+      try {
+        await connection.rollback();
+      } catch (_) {
+        /* ignore */
+      }
+      throw err;
+    }
+  } finally {
+    await connection.execute('SELECT RELEASE_LOCK(?)', [lockName]).catch(() => {});
+    connection.release();
+  }
 }
 
 async function notify(userId, sensorId, value, time) {
@@ -244,7 +339,11 @@ async function saveMeasurement(userId, body) {
   if (error) throw new HttpError(400, error);
 
   body.measurementTime = exactSecond(body.measurementTime).toISOString();
-  const measurementTime = await upsertReading(userId, sensor, body);
+
+  // Per-sensor queue + transaction/row-lock inside upsertReading.
+  const measurementTime = await enqueueSensorWrite(sensor.Id, () =>
+    upsertReading(userId, sensor, body),
+  );
   void notify(userId, sensor.Id, body.glucoseValue, measurementTime);
   return {
     message: 'Measurement saved successfully.',
@@ -288,40 +387,51 @@ async function syncBulk(userId, body) {
     ).values(),
   ];
 
-  let inserted = 0;
-  let duplicates = 0;
-  const acknowledged = [];
-  const insertedRows = [];
+  const result = await enqueueSensorWrite(sensor.Id, () =>
+    withTransaction(async (connection) => {
+      let inserted = 0;
+      let duplicates = 0;
+      const acknowledged = [];
+      const insertedRows = [];
 
-  for (const d of unique) {
-    d.measurementTime = exactSecond(d.measurementTime).toISOString();
-    try {
-      const mt = await upsertReading(userId, sensor, d);
-      inserted += 1;
-      insertedRows.push({ value: d.glucoseValue, time: mt });
-      if (d.sequenceNumber != null) acknowledged.push(d.sequenceNumber);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (/duplicate|primary|unique/i.test(message)) {
-        duplicates += 1;
-        if (d.sequenceNumber != null) acknowledged.push(d.sequenceNumber);
-        continue;
+      for (const d of unique) {
+        d.measurementTime = exactSecond(d.measurementTime).toISOString();
+        try {
+          const mt = await upsertReadingOnConnection(connection, userId, sensor, d);
+          inserted += 1;
+          insertedRows.push({ value: d.glucoseValue, time: mt });
+          if (d.sequenceNumber != null) acknowledged.push(d.sequenceNumber);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (/duplicate|primary|unique/i.test(message)) {
+            duplicates += 1;
+            if (d.sequenceNumber != null) acknowledged.push(d.sequenceNumber);
+            continue;
+          }
+          throw err;
+        }
       }
-      throw err;
-    }
-  }
 
-  if (insertedRows.length) {
-    const latest = insertedRows.reduce((a, b) => (a.time > b.time ? a : b));
+      return {
+        inserted,
+        duplicates,
+        acknowledged,
+        insertedRows,
+      };
+    }),
+  );
+
+  if (result.insertedRows.length) {
+    const latest = result.insertedRows.reduce((a, b) => (a.time > b.time ? a : b));
     void notify(userId, sensor.Id, latest.value, latest.time);
   }
 
   return {
-    insertedCount: inserted,
-    duplicateCount: duplicates,
+    insertedCount: result.inserted,
+    duplicateCount: result.duplicates,
     skippedCount: skipped.length,
     skipped: skipped.slice(0, 20),
-    acknowledgedSequenceNumbers: [...new Set(acknowledged)],
+    acknowledgedSequenceNumbers: [...new Set(result.acknowledged)],
   };
 }
 
