@@ -283,6 +283,7 @@ async function resendVerification(body) {
 }
 
 async function login(body) {
+  await ensureAuthTables();
   const email = String(body.email || '').trim().toLowerCase();
   const password = String(body.password || '');
   const user = await findUserByEmail(email);
@@ -489,6 +490,7 @@ async function social(body) {
   if (String(body.provider || '').toLowerCase() !== 'google') {
     throw new HttpError(400, 'This social provider is not supported.');
   }
+  await ensureAuthTables();
   const clientId = process.env.GOOGLE_CLIENT_ID || '';
   if (!clientId) throw new HttpError(400, 'Google authentication is not configured.');
 
