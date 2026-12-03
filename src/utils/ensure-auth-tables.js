@@ -40,6 +40,19 @@ async function ensureAuthTables() {
       INDEX IX_EmailVerify_User (UserId)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
+  // Persist latest access JWT on Users.AccessToken (column may already exist).
+  try {
+    await query(
+      `ALTER TABLE Users
+       ADD COLUMN AccessToken TEXT NULL`,
+    );
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (!/Duplicate column name/i.test(msg) && !/ER_DUP_FIELDNAME/i.test(msg)) {
+      throw err;
+    }
+  }
+
   ensured = true;
 }
 

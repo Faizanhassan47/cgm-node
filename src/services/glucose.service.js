@@ -449,9 +449,10 @@ function resolveRange(queryParams) {
 }
 
 async function history(userId, queryParams) {
+  // Default page size 100 — Flutter History "Load more" uses the same size.
   const page = Math.max(1, Number(queryParams.page) || 1);
   const requested = Number(queryParams.pageSize || queryParams.limit || 100) || 100;
-  const pageSize = Math.min(250, Math.max(1, requested));
+  const pageSize = Math.min(50, Math.max(1, requested));
   const { start, end } = resolveRange(queryParams);
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start > end) {
     throw new HttpError(400, 'Invalid history time range.');
@@ -475,6 +476,8 @@ async function history(userId, queryParams) {
 
   const countRows = await query(`SELECT COUNT(*) AS totalCount ${sql}`, params);
   const totalCount = Number(countRows[0]?.totalCount || 0);
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize) || 1);
+  const hasMore = page * pageSize < totalCount;
   const rows = await query(
     `SELECT SensorId,MeasurementTime,GlucoseValue,SequenceNumber,BatteryVoltageMv,DeviceTemperatureC,WE1CurrentNa,ReceivedAt,Source
      ${sql} ORDER BY MeasurementTime DESC LIMIT ? OFFSET ?`,
@@ -496,10 +499,11 @@ async function history(userId, queryParams) {
     page,
     pageSize,
     totalCount,
-    totalPages: Math.max(1, Math.ceil(totalCount / pageSize)),
+    totalPages,
+    nextPage: hasMore ? page + 1 : null,
     startUtc: start.toISOString(),
     endUtc: end.toISOString(),
-    hasMore: page * pageSize < totalCount,
+    hasMore,
     filters: {
       sensorId: queryParams.sensorId ? Number(queryParams.sensorId) : null,
       minMg: queryParams.minMg != null && queryParams.minMg !== '' ? Number(queryParams.minMg) : null,

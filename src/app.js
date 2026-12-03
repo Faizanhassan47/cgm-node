@@ -2,6 +2,7 @@
 'use strict';
 
 const express = require('express');
+const cookieParser = require('cookie-parser');
 const { corsMiddleware } = require('./middlewares/cors');
 const { notFound, errorHandler } = require('./middlewares/errors');
 
@@ -83,6 +84,7 @@ function createApp() {
   });
 
   app.use(corsMiddleware());
+  app.use(cookieParser());
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ extended: true }));
 
