@@ -29,8 +29,7 @@
     "test:phase7-recovery": "node tests/regression/phase7-process-recovery.js",
     "test:phase7-edge": "node tests/regression/phase7-edge-live.js",
     "bench:phase7": "node tests/performance/phase7-car-bench.js",
-    "start:multi-api": "node scripts/start-multi-api.js",
-    "scaling:profile": "node scripts/apply-scaling-profile.js"
+    "start:multi-api": "node scripts/start-multi-api.js"
   },
   "engines": {
     "node": ">=18"

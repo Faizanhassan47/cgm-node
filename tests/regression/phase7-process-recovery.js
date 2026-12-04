@@ -147,7 +147,7 @@ async function main() {
         'P7-R-03',
         'PM2 available',
         'Blocked',
-        'pm2 not installed; supervisor recovery covered by P7-R-02; deploy/ecosystem.config.cjs ready',
+        'pm2 not installed; supervisor recovery covered by P7-R-02',
         Date.now() - t0,
       );
     }
