@@ -9,7 +9,10 @@ const { query } = require('../config/db');
 
 /** @type {import('socket.io').Namespace | null} */
 let ioNamespace = null;
+/** @type {import('socket.io').Server | null} */
+let ioServer = null;
 let activeConnections = 0;
+let clusterAdapterEnabled = false;
 
 function userRoom(userId) {
   return `user_${userId}`;
@@ -46,6 +49,26 @@ function attachGlucoseHub(httpServer, _corsOrigins) {
     perMessageDeflate: false,
   });
 
+  // Cluster workers: share Socket.IO rooms/events without Redis.
+  // setupPrimary() runs in cluster.js primary; workers only attach createAdapter().
+  if (
+    process.env.CGM_CLUSTER_WORKER === '1' &&
+    String(process.env.WS_CLUSTER_ADAPTER || '1') !== '0'
+  ) {
+    try {
+      const { createAdapter } = require('@socket.io/cluster-adapter');
+      io.adapter(createAdapter());
+      clusterAdapterEnabled = true;
+      console.log('[WS] @socket.io/cluster-adapter enabled');
+    } catch (err) {
+      console.warn(
+        '[WS] cluster-adapter unavailable; WS events stay process-local:',
+        err.message || err,
+      );
+    }
+  }
+
+  ioServer = io;
   const nsp = io.of('/hubs/glucose');
   ioNamespace = nsp;
 
@@ -241,10 +264,20 @@ function applyBridgedPublish({ event, familyIds, userIds, payload }) {
   return false;
 }
 
+function getClusterAdapterEnabled() {
+  return clusterAdapterEnabled;
+}
+
+function getIoServer() {
+  return ioServer;
+}
+
 module.exports = {
   attachGlucoseHub,
   publishGlucoseUpdate,
   publishNotification,
   applyBridgedPublish,
   getActiveConnectionCount,
+  getClusterAdapterEnabled,
+  getIoServer,
 };

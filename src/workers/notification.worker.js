@@ -178,9 +178,21 @@ async function drainAlertQueue() {
   if (alertBusy) return;
   alertBusy = true;
   try {
-    if (!firebase.isReady()) return;
-
     await recoverExpiredLeases();
+
+    // Firebase down must not discard obligations — defer attempts with backoff.
+    if (!firebase.isReady()) {
+      await query(
+        `UPDATE AlertQueue
+         SET NextAttemptAt = DATE_ADD(UTC_TIMESTAMP(), INTERVAL 1 MINUTE),
+             ErrorMessage = COALESCE(ErrorMessage, 'Firebase unavailable; deferred')
+         WHERE Status IN ('Pending','Failed')
+           AND RetryCount < 3
+           AND (NextAttemptAt IS NULL OR NextAttemptAt <= UTC_TIMESTAMP())
+         LIMIT ${ALERT_BATCH}`,
+      ).catch(() => {});
+      return;
+    }
 
     const items = await query(
       `SELECT q.Id AS QueueId, q.AlertId, q.RetryCount, a.Title, a.Message

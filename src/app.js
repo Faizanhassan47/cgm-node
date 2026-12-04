@@ -1,9 +1,27 @@
 'use strict';
 
 // Central env load must be first.
-const { loadEnv, getEnv } = require('./config/env');
+const { loadEnv, getEnv, parseBool } = require('./config/env');
 loadEnv();
 const env = getEnv();
+
+// Prevent accidental test-only / suppression flags in production.
+if (env.isProd) {
+  const banned = [
+    'GLUCOSE_DRY_RUN',
+    'PERF_BENCH',
+    'GLUCOSE_SKIP_NOTIFY',
+    'DISABLE_EXTERNAL_NOTIFY',
+  ];
+  for (const key of banned) {
+    if (parseBool(process.env[key], false)) {
+      console.error(
+        `[security] Refusing to start: ${key}=1 is not allowed in production.`,
+      );
+      process.exit(1);
+    }
+  }
+}
 
 const http = require('http');
 const express = require('express');
@@ -211,6 +229,8 @@ async function main() {
   if (!shouldRunApi(env.processRole) && shouldRunWorkers(env.processRole)) {
     console.log(`[worker] running (pid=${process.pid})`);
   }
+
+  return server;
 }
 
 if (require.main === module) {

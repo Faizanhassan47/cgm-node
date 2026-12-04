@@ -1,20 +1,19 @@
 'use strict';
 
 /**
- * Optional multi-process API launcher (disabled by default).
+ * Multi-process API launcher with sticky sessions + Socket.IO cluster adapter.
  *
  * Enable with:
  *   CLUSTER_WORKERS=2 PROCESS_ROLE=api node src/cluster.js
  *
- * Requirements before production enablement:
- * - Sticky sessions or Redis Socket.IO adapter for WebSockets
- * - Distributed rate limiting (in-memory limiters are per-process)
+ * Requirements:
+ * - Sticky sessions (@socket.io/sticky) so WS upgrades stay on one worker
+ * - @socket.io/cluster-adapter so room emits fan out across workers (no Redis)
  * - Notification workers MUST run separately (PROCESS_ROLE=worker)
  * - DB pool size × worker count must stay under MySQL max_connections
- *
- * Do not enable until distributed state is approved.
  */
 const cluster = require('cluster');
+const http = require('http');
 const os = require('os');
 const { loadEnv, getEnv } = require('./config/env');
 
@@ -35,6 +34,7 @@ if (workers <= 0) {
 
 // Cluster must never start notification workers inside each fork.
 process.env.PROCESS_ROLE = 'api';
+process.env.CLUSTER_WORKERS = String(workers);
 
 if (cluster.isPrimary) {
   const count = Math.min(workers, os.cpus().length);
@@ -42,15 +42,39 @@ if (cluster.isPrimary) {
     `[cluster] primary ${process.pid} forking ${count} API workers (cpus=${os.cpus().length})`,
   );
 
+  try {
+    const { setupMaster } = require('@socket.io/sticky');
+    const { setupPrimary } = require('@socket.io/cluster-adapter');
+    const host = env.apiHost || process.env.API_HOST || '0.0.0.0';
+    const port = Number(env.apiPort || process.env.API_PORT || 5088);
+    const httpServer = http.createServer();
+    setupMaster(httpServer, { loadBalancingMethod: 'least-connection' });
+    setupPrimary();
+    httpServer.listen(port, host, () => {
+      console.log(
+        `[cluster] sticky primary listening on ${host}:${port} (workers=${count})`,
+      );
+    });
+  } catch (err) {
+    console.error(
+      '[cluster] sticky/cluster-adapter setup failed:',
+      err.message || err,
+    );
+    process.exit(1);
+  }
+
   for (let i = 0; i < count; i += 1) {
-    cluster.fork();
+    cluster.fork({ CGM_CLUSTER_WORKER: '1', CLUSTER_WORKERS: String(workers) });
   }
 
   cluster.on('exit', (worker, code, signal) => {
     console.warn(
       `[cluster] worker ${worker.process.pid} exited code=${code} signal=${signal}; restarting`,
     );
-    cluster.fork();
+    cluster.fork({
+      CGM_CLUSTER_WORKER: '1',
+      CLUSTER_WORKERS: String(workers),
+    });
   });
 
   const shutdown = (signal) => {
@@ -63,9 +87,19 @@ if (cluster.isPrimary) {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 } else {
+  process.env.CGM_CLUSTER_WORKER = '1';
+  const { setupWorker } = require('@socket.io/sticky');
   const { main } = require('./app');
-  main().catch((err) => {
-    console.error('[cluster] worker failed:', err.message || err);
-    process.exit(1);
-  });
+  main()
+    .then((server) => {
+      if (!server) {
+        throw new Error('API server was not started in cluster worker');
+      }
+      setupWorker(server);
+      console.log(`[cluster] sticky worker ready pid=${process.pid}`);
+    })
+    .catch((err) => {
+      console.error('[cluster] worker failed:', err.message || err);
+      process.exit(1);
+    });
 }

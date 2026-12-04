@@ -58,9 +58,17 @@ function errorHandler(err, req, res, _next) {
     requestId: req.id,
   };
 
-  if (err.code === 'DB_POOL_EXHAUSTED' || status === 503) {
-    body.code = 'DB_POOL_EXHAUSTED';
-    res.setHeader('Retry-After', '2');
+  if (status === 503) {
+    body.code =
+      err.code === 'OVERLOADED'
+        ? 'OVERLOADED'
+        : err.code === 'DB_POOL_EXHAUSTED'
+          ? 'DB_POOL_EXHAUSTED'
+          : err.code || 'UNAVAILABLE';
+    res.setHeader(
+      'Retry-After',
+      String(process.env.OVERLOAD_RETRY_AFTER_SEC || 2),
+    );
   }
 
   if (err.extra && status < 500 && !isProd) {

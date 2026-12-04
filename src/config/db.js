@@ -3,7 +3,6 @@
 const mysql = require('mysql2/promise');
 const { loadEnv, getEnv } = require('./env');
 
-// Ensure env is loaded before pool creation (safe if already loaded).
 loadEnv();
 
 function parseConnectionString(value) {
@@ -14,13 +13,18 @@ function parseConnectionString(value) {
       .filter(Boolean)
       .map((item) => {
         const i = item.indexOf('=');
-        return [item.slice(0, i).trim().toLowerCase(), item.slice(i + 1).trim()];
+        return [
+          item.slice(0, i).trim().toLowerCase(),
+          item.slice(i + 1).trim(),
+        ];
       }),
   );
 }
 
 function dbFromEnv() {
-  const raw = process.env.DB_CONNECTION_STRING;
+  const forceDiscrete =
+    String(process.env.CGM_FORCE_LOCAL_DB || '').toLowerCase() === '1';
+  const raw = forceDiscrete ? '' : process.env.DB_CONNECTION_STRING;
   if (raw) {
     const c = parseConnectionString(raw);
     const sslMode = (c.sslmode || '').toLowerCase();
@@ -53,6 +57,71 @@ function dbFromEnv() {
 const env = getEnv();
 const dbConfig = dbFromEnv();
 
+/** Hostinger wait_timeout defaults to 20s — raise per-session to avoid churn. */
+const SESSION_WAIT_TIMEOUT = Math.max(
+  60,
+  Number(process.env.DB_SESSION_WAIT_TIMEOUT || 600) || 600,
+);
+
+/**
+ * mysql2 default idleTimeout=60s closes pooled conns → new TCP connects
+ * burn MAX_CONNECTIONS_PER_HOUR. Keep idle connections longer than session wait.
+ */
+const POOL_IDLE_TIMEOUT_MS = Math.max(
+  0,
+  Number(process.env.DB_POOL_IDLE_TIMEOUT_MS || SESSION_WAIT_TIMEOUT * 1000 - 30_000) ||
+    570_000,
+);
+
+let connectionsCreated = 0;
+let connectionErrors = 0;
+let quotaCircuitOpenUntil = 0;
+let lastCreateAt = 0;
+const createTimestamps = [];
+
+function noteConnectionCreated() {
+  connectionsCreated += 1;
+  lastCreateAt = Date.now();
+  createTimestamps.push(lastCreateAt);
+  while (
+    createTimestamps.length &&
+    createTimestamps[0] < lastCreateAt - 60_000
+  ) {
+    createTimestamps.shift();
+  }
+}
+
+function isQuotaError(err) {
+  if (!err) return false;
+  const msg = String(err.message || '');
+  return (
+    /max_connections_per_hour/i.test(msg) ||
+    /max_user_connections/i.test(msg) ||
+    err.errno === 1226
+  );
+}
+
+function assertQuotaCircuit() {
+  if (Date.now() < quotaCircuitOpenUntil) {
+    const e = new Error(
+      'Database connection quota circuit open. Backing off to protect Hostinger limits.',
+    );
+    e.status = 503;
+    e.code = 'DB_QUOTA_CIRCUIT';
+    throw e;
+  }
+}
+
+function tripQuotaCircuit(err) {
+  connectionErrors += 1;
+  // Back off 5 minutes after hourly quota exhaustion.
+  quotaCircuitOpenUntil = Date.now() + 5 * 60_000;
+  console.error(
+    '[DB] connection quota/limit hit — circuit open 5m:',
+    err.message || err,
+  );
+}
+
 const pool = mysql.createPool({
   host: dbConfig.host,
   port: dbConfig.port,
@@ -61,12 +130,25 @@ const pool = mysql.createPool({
   database: dbConfig.database,
   waitForConnections: true,
   connectionLimit: env.dbPoolLimit,
+  maxIdle: env.dbPoolLimit,
+  idleTimeout: POOL_IDLE_TIMEOUT_MS,
   queueLimit: env.dbQueueLimit,
   connectTimeout: env.dbConnectTimeoutMs,
   timezone: 'Z',
   ssl: dbConfig.ssl,
+  allowPublicKeyRetrieval:
+    !dbConfig.ssl &&
+    (dbConfig.host === '127.0.0.1' || dbConfig.host === 'localhost'),
   enableKeepAlive: true,
-  keepAliveInitialDelay: 10_000,
+  keepAliveInitialDelay: 5_000,
+  dateStrings: false,
+});
+
+pool.on('connection', (connection) => {
+  noteConnectionCreated();
+  connection.query(
+    `SET time_zone = '+00:00', SESSION wait_timeout = ${SESSION_WAIT_TIMEOUT}, SESSION interactive_timeout = ${SESSION_WAIT_TIMEOUT}`,
+  );
 });
 
 function isPoolExhaustedError(err) {
@@ -79,23 +161,37 @@ function isPoolExhaustedError(err) {
 }
 
 function poolStats() {
-  // mysql2 pool internals (stable enough for ops metrics)
   const p = pool.pool;
   return {
     connectionLimit: env.dbPoolLimit,
     queueLimit: env.dbQueueLimit,
+    idleTimeoutMs: POOL_IDLE_TIMEOUT_MS,
+    sessionWaitTimeout: SESSION_WAIT_TIMEOUT,
     all: p?._allConnections?.length ?? null,
     free: p?._freeConnections?.length ?? null,
     queue: p?._connectionQueue?.length ?? null,
+    connectionsCreated,
+    connectionErrors,
+    createsPerMinute: createTimestamps.length,
+    quotaCircuitOpen: Date.now() < quotaCircuitOpenUntil,
+    quotaCircuitOpenUntil: quotaCircuitOpenUntil || null,
   };
 }
 
 async function query(sql, params = []) {
+  assertQuotaCircuit();
   const started = process.hrtime.bigint();
   try {
     const [rows] = await pool.execute(sql, params);
     return rows;
   } catch (err) {
+    if (isQuotaError(err)) {
+      tripQuotaCircuit(err);
+      const e = new Error('Database connection quota exceeded. Retry later.');
+      e.status = 503;
+      e.code = 'DB_QUOTA';
+      throw e;
+    }
     if (isPoolExhaustedError(err)) {
       const e = new Error('Database temporarily unavailable.');
       e.status = 503;
@@ -109,10 +205,9 @@ async function query(sql, params = []) {
       const { recordDbQuery } = require('../middlewares/metrics');
       recordDbQuery(ms);
     } catch (_) {
-      /* metrics optional during early boot */
+      /* ignore */
     }
     if (env.dbQueryLog) {
-      // No SQL text / params logged (may contain PHI).
       console.log(
         JSON.stringify({
           msg: 'db_query',
@@ -125,10 +220,19 @@ async function query(sql, params = []) {
 }
 
 async function withTransaction(fn) {
+  assertQuotaCircuit();
   let connection;
+  const acquireStart = process.hrtime.bigint();
   try {
     connection = await pool.getConnection();
   } catch (err) {
+    if (isQuotaError(err)) {
+      tripQuotaCircuit(err);
+      const e = new Error('Database connection quota exceeded. Retry later.');
+      e.status = 503;
+      e.code = 'DB_QUOTA';
+      throw e;
+    }
     if (isPoolExhaustedError(err)) {
       const e = new Error('Database temporarily unavailable.');
       e.status = 503;
@@ -137,11 +241,38 @@ async function withTransaction(fn) {
     }
     throw err;
   }
+  const acquireMs = Number(process.hrtime.bigint() - acquireStart) / 1e6;
+  try {
+    require('../middlewares/metrics').recordStage('db_conn_acquire', acquireMs);
+    require('../middlewares/metrics').recordDbQuery(0, acquireMs);
+  } catch (_) {
+    /* ignore */
+  }
 
   try {
+    const beginStart = process.hrtime.bigint();
     await connection.beginTransaction();
+    try {
+      require('../middlewares/metrics').recordStage(
+        'db_begin',
+        Number(process.hrtime.bigint() - beginStart) / 1e6,
+      );
+    } catch (_) {
+      /* ignore */
+    }
+
     const result = await fn(connection);
+
+    const commitStart = process.hrtime.bigint();
     await connection.commit();
+    try {
+      require('../middlewares/metrics').recordStage(
+        'db_commit',
+        Number(process.hrtime.bigint() - commitStart) / 1e6,
+      );
+    } catch (_) {
+      /* ignore */
+    }
     return result;
   } catch (err) {
     try {
@@ -149,7 +280,33 @@ async function withTransaction(fn) {
     } catch (_) {
       /* ignore */
     }
+    if (isQuotaError(err)) tripQuotaCircuit(err);
     throw err;
+  } finally {
+    connection.release();
+  }
+}
+
+/**
+ * Borrow one pooled connection for a single callback (released always).
+ */
+async function withConnection(fn) {
+  assertQuotaCircuit();
+  let connection;
+  try {
+    connection = await pool.getConnection();
+  } catch (err) {
+    if (isQuotaError(err)) {
+      tripQuotaCircuit(err);
+      const e = new Error('Database connection quota exceeded. Retry later.');
+      e.status = 503;
+      e.code = 'DB_QUOTA';
+      throw e;
+    }
+    throw err;
+  }
+  try {
+    return await fn(connection);
   } finally {
     connection.release();
   }
@@ -167,6 +324,7 @@ async function pingWithRetry(attempts = 5, delayMs = 2000) {
       return;
     } catch (err) {
       lastErr = err;
+      if (isQuotaError(err)) throw err;
       console.warn(
         `[DB] ping attempt ${i}/${attempts} failed: ${err.code || err.message}`,
       );
@@ -186,10 +344,12 @@ module.exports = {
   pool,
   query,
   withTransaction,
+  withConnection,
   ping,
   pingWithRetry,
   dbConfig,
   poolStats,
   closePool,
   isPoolExhaustedError,
+  isQuotaError,
 };

@@ -327,6 +327,11 @@ async function logoutAll(userId) {
     'UPDATE Users SET AccessToken=NULL, TokenVersion=TokenVersion+1 WHERE Id=?',
     [userId],
   );
+  try {
+    require('../middlewares/auth').invalidateActiveUserCache(userId);
+  } catch (_) {
+    /* ignore */
+  }
   return { message: 'Logged out from all devices.' };
 }
 
@@ -362,6 +367,11 @@ async function changePassword(userId, body) {
     'UPDATE Users SET PasswordHash=?, TokenVersion=TokenVersion+1, UpdatedAt=UTC_TIMESTAMP() WHERE Id=?',
     [hash, userId],
   );
+  try {
+    require('../middlewares/auth').invalidateActiveUserCache(userId);
+  } catch (_) {
+    /* ignore */
+  }
 
   // TokenVersion bumped — issue fresh JWTs so the open session stays valid.
   const refreshed = await findUserById(userId);
@@ -458,6 +468,11 @@ async function resetPassword(body) {
     'UPDATE Users SET PasswordHash=?, TokenVersion=TokenVersion+1, UpdatedAt=UTC_TIMESTAMP() WHERE Id=?',
     [hash, rows[0].UserId],
   );
+  try {
+    require('../middlewares/auth').invalidateActiveUserCache(rows[0].UserId);
+  } catch (_) {
+    /* ignore */
+  }
   await query(
     'UPDATE PasswordResetRequests SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE Id=?',
     [rows[0].Id],
@@ -479,6 +494,11 @@ async function deleteAccount(userId) {
     'UPDATE Users SET IsActive=0, AccessToken=NULL, TokenVersion=TokenVersion+1, UpdatedAt=UTC_TIMESTAMP() WHERE Id=?',
     [userId],
   );
+  try {
+    require('../middlewares/auth').invalidateActiveUserCache(userId);
+  } catch (_) {
+    /* ignore */
+  }
   return {
     success: true,
     message:

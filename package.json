@@ -21,7 +21,16 @@
     "bench:mixed": "node tests/performance/mixed-workload.benchmark.js",
     "bench:stress": "node tests/performance/stress.benchmark.js",
     "bench:all": "node tests/performance/health.benchmark.js && node tests/performance/auth.benchmark.js && node tests/performance/glucose-write.benchmark.js && node tests/performance/glucose-read.benchmark.js && node tests/performance/mixed-workload.benchmark.js",
-    "profile:loop": "node tests/performance/profile-event-loop.js"
+    "profile:loop": "node tests/performance/profile-event-loop.js",
+    "test:phase6-offline": "node tests/regression/phase6-offline-suite.js",
+    "test:phase6-http": "node tests/regression/phase6-http-edge.js",
+    "test:phase6": "node tests/regression/phase6-offline-suite.js && node tests/regression/phase6-http-edge.js",
+    "test:phase7-notify": "node tests/regression/phase7-notify-unit.js",
+    "test:phase7-recovery": "node tests/regression/phase7-process-recovery.js",
+    "test:phase7-edge": "node tests/regression/phase7-edge-live.js",
+    "bench:phase7": "node tests/performance/phase7-car-bench.js",
+    "start:multi-api": "node scripts/start-multi-api.js",
+    "scaling:profile": "node scripts/apply-scaling-profile.js"
   },
   "engines": {
     "node": ">=18"
@@ -43,7 +52,7 @@
     "jsonwebtoken": "^9.0.2",
     "multer": "^1.4.5-lts.2",
     "mysql2": "^3.12.0",
-    "nodemailer": "^6.10.1",
+    "nodemailer": "^10.6.3",
     "pino": "^10.4.0",
     "pino-http": "^11.0.0",
     "socket.io": "^4.8.1"

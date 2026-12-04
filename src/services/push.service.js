@@ -164,10 +164,16 @@ async function sendToUser(
 }
 
 async function enqueueAlert(alertId) {
+  // Idempotent when a Pending/Processing row already exists for this alert.
   await query(
     `INSERT INTO AlertQueue(AlertId, Status, RetryCount, CreatedAt)
-     VALUES(?,'Pending',0,UTC_TIMESTAMP())`,
-    [alertId],
+     SELECT ?, 'Pending', 0, UTC_TIMESTAMP()
+     FROM DUAL
+     WHERE NOT EXISTS (
+       SELECT 1 FROM AlertQueue
+       WHERE AlertId = ? AND Status IN ('Pending', 'Processing')
+     )`,
+    [alertId, alertId],
   );
 }
 

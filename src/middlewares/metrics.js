@@ -19,6 +19,39 @@ let dbQueryCount = 0;
 let dbWaitMsSum = 0;
 let dbWaitCount = 0;
 
+/** Aggregated stage timings (ms) — no PHI / tokens. */
+const stageStats = Object.create(null);
+
+function recordStage(name, durationMs) {
+  if (!name || !Number.isFinite(durationMs) || durationMs < 0) return;
+  let s = stageStats[name];
+  if (!s) {
+    s = { count: 0, sum: 0, max: 0, samples: [] };
+    stageStats[name] = s;
+  }
+  s.count += 1;
+  s.sum += durationMs;
+  if (durationMs > s.max) s.max = durationMs;
+  if (s.samples.length < 5000) s.samples.push(durationMs);
+  else if (s.count % 20 === 0) s.samples[s.count % 5000] = durationMs;
+}
+
+function stageSnapshot() {
+  const out = {};
+  for (const [name, s] of Object.entries(stageStats)) {
+    const sorted = s.samples.slice().sort((a, b) => a - b);
+    out[name] = {
+      count: s.count,
+      avgMs: s.count ? Number((s.sum / s.count).toFixed(2)) : 0,
+      maxMs: Number(s.max.toFixed(2)),
+      p50Ms: Number(percentile(sorted, 50).toFixed(2)),
+      p95Ms: Number(percentile(sorted, 95).toFixed(2)),
+      p99Ms: Number(percentile(sorted, 99).toFixed(2)),
+    };
+  }
+  return out;
+}
+
 const elDelay = monitorEventLoopDelay({ resolution: 20 });
 elDelay.enable();
 
@@ -165,6 +198,8 @@ function snapshot(extras = {}) {
     notifications: {
       queueBacklog: extras.alertQueueBacklog ?? null,
     },
+    glucoseWrites: extras.glucoseWrites || null,
+    stages: stageSnapshot(),
   };
 }
 
@@ -177,6 +212,8 @@ module.exports = {
   snapshot,
   recordRejected,
   recordDbQuery,
+  recordStage,
+  stageSnapshot,
   resetDelayHistogram,
   // exposed for tests / overload coupling
   _internals: {

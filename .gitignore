@@ -1,8 +1,25 @@
 node_modules/
 .env
 .env.local
+.env.loadtest
+.env.scaling
 *.log
 .DS_Store
 serviceAccountKey.json
 firebase-service-account.json
 *-firebase-adminsdk-*.json
+
+# Local / loadtest artifacts (never commit)
+.local-mysql/
+tests/loadtest-data/
+docs/*_RESULTS.json
+docs/*_RESULTS.JSON
+docs/LT_PHASE3_INVENTORY.json
+docs/k6-*-summary.json
+docs/phase3-*.json
+docs/phase4-metrics*.json
+docs/phase5-metrics*.json
+docs/PHASE7_*.json
+docs/pool-exhaustion-smoke.json
+docs/GLUCOSE_WRITE_VERIFICATION_RESULTS.json
+npm-audit*.json

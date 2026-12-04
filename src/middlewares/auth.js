@@ -76,6 +76,7 @@ function requireAuth(req, _res, next) {
     return next(new HttpError(401, 'Unauthorized.'));
   }
 
+  const t0 = process.hrtime.bigint();
   try {
     const payload = verifyToken(token);
     if (payload.token_type === 'refresh') {
@@ -88,6 +89,14 @@ function requireAuth(req, _res, next) {
       tokenVersion: payload.token_version,
       deviceId: payload.device_id,
     };
+    try {
+      require('./metrics').recordStage(
+        'jwt_verify',
+        Number(process.hrtime.bigint() - t0) / 1e6,
+      );
+    } catch (_) {
+      /* ignore */
+    }
     return next();
   } catch {
     audit('auth_invalid_token', { ip: clientIp(req), path: req.path });
@@ -106,13 +115,80 @@ function requireSelfParam(paramName = 'userId') {
   };
 }
 
+/** Short TTL cache — cuts a DB round-trip on hot glucose write paths. */
+const ACTIVE_USER_TTL_MS = Math.max(
+  0,
+  Number(process.env.AUTH_ACTIVE_CACHE_MS || 5_000),
+);
+const ACTIVE_USER_CACHE_MAX = Math.max(
+  100,
+  Number(process.env.AUTH_ACTIVE_CACHE_MAX || 10_000),
+);
+const activeUserCache = new Map();
+
+function cacheActiveUser(userId, value) {
+  if (ACTIVE_USER_TTL_MS <= 0) return;
+  if (activeUserCache.size >= ACTIVE_USER_CACHE_MAX) {
+    const first = activeUserCache.keys().next().value;
+    if (first != null) activeUserCache.delete(first);
+  }
+  activeUserCache.set(userId, value);
+}
+
+/** Invalidate cached active-user state (logout / deactivate / token bump). */
+function invalidateActiveUserCache(userId) {
+  if (userId == null) {
+    activeUserCache.clear();
+    return;
+  }
+  activeUserCache.delete(Number(userId));
+}
+
 async function requireActiveUser(req, _res, next) {
+  const t0 = process.hrtime.bigint();
   try {
+    const userId = Number(req.user.sub);
+    const now = Date.now();
+    const cached = activeUserCache.get(userId);
+    if (cached && cached.expiresAt > now) {
+      if (!cached.isActive) {
+        return next(new HttpError(401, 'Account is inactive.'));
+      }
+      if (
+        req.user.tokenVersion != null &&
+        Number(cached.tokenVersion) !== Number(req.user.tokenVersion)
+      ) {
+        return next(new HttpError(401, 'Session expired. Please sign in again.'));
+      }
+      try {
+        require('./metrics').recordStage(
+          'active_user_cache_hit',
+          Number(process.hrtime.bigint() - t0) / 1e6,
+        );
+      } catch (_) {
+        /* ignore */
+      }
+      return next();
+    }
+
     const rows = await query(
       'SELECT Id, IsActive, TokenVersion FROM Users WHERE Id=?',
-      [req.user.sub],
+      [userId],
     );
+    try {
+      require('./metrics').recordStage(
+        'active_user_db',
+        Number(process.hrtime.bigint() - t0) / 1e6,
+      );
+    } catch (_) {
+      /* ignore */
+    }
     if (!rows.length || !rows[0].IsActive) {
+      cacheActiveUser(userId, {
+        isActive: false,
+        tokenVersion: null,
+        expiresAt: now + ACTIVE_USER_TTL_MS,
+      });
       return next(new HttpError(401, 'Account is inactive.'));
     }
     if (
@@ -121,6 +197,11 @@ async function requireActiveUser(req, _res, next) {
     ) {
       return next(new HttpError(401, 'Session expired. Please sign in again.'));
     }
+    cacheActiveUser(userId, {
+      isActive: true,
+      tokenVersion: Number(rows[0].TokenVersion),
+      expiresAt: now + ACTIVE_USER_TTL_MS,
+    });
     return next();
   } catch (err) {
     return next(err);
@@ -135,4 +216,5 @@ module.exports = {
   requireActiveUser,
   requireSelfParam,
   jwtOptions,
+  invalidateActiveUserCache,
 };
