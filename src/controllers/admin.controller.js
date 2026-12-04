@@ -53,6 +53,23 @@ async function listRecentGlucose(req, res) {
     await adminService.listRecentGlucose({
       page: req.query.page,
       pageSize: req.query.pageSize,
+      userId: req.query.userId,
+      date: req.query.date,
+      dateFrom: req.query.dateFrom,
+      dateTo: req.query.dateTo,
+    }),
+  );
+}
+
+async function listActivityLogs(req, res) {
+  res.json(
+    await adminService.listActivityLogs({
+      page: req.query.page,
+      pageSize: req.query.pageSize,
+      userId: req.query.userId,
+      date: req.query.date,
+      category: req.query.category,
+      q: req.query.q,
     }),
   );
 }
@@ -66,4 +83,5 @@ module.exports = {
   listSensors,
   listDevices,
   listRecentGlucose,
+  listActivityLogs,
 };

@@ -64,11 +64,10 @@ async function active(userId) {
     session = null;
   }
   if (session?.status === 'warming_up' && session.warmupEndsAt) {
-    s.Status = 'Warmup';
-    // Keep Sensors.ActivatedAt as warm-up end for legacy readers; do not
-    // overwrite StartedAt. Session carries the real activation clock.
     const ends = new Date(session.warmupEndsAt);
+    // Stale / elapsed warm-up must not flip Sensors back to Warmup for Home.
     if (!Number.isNaN(ends.getTime()) && ends > now) {
+      s.Status = 'Warmup';
       s.ActivatedAt = ends;
     }
   }
@@ -100,7 +99,18 @@ async function start(userId, body) {
     `SELECT Id FROM Sensors WHERE UserId=? AND SensorIdentifier=? ORDER BY StartedAt DESC LIMIT 1`,
     [userId, serial],
   );
-  const isNewHardware = !prior.length;
+  // Known BLE/serial already in CGMDevices (reconnect) → skip Home cooldown.
+  let knownBle = false;
+  try {
+    knownBle = await sensorSessions.shouldSkipWarmupForIdentity(userId, serial);
+  } catch (_) {
+    knownBle = false;
+  }
+  const clientSkip =
+    body.skipWarmup === true ||
+    String(body.skipWarmup || '').toLowerCase() === 'true' ||
+    Number(body.warmupMinutes) === 0;
+  const isNewHardware = !prior.length && !knownBle && !clientSkip;
   const requestedWarmup = body.warmupMinutes ?? 120;
   const warmupMinutes = isNewHardware ? Math.max(0, Number(requestedWarmup) || 0) : 0;
   const isImmediate = warmupMinutes === 0;

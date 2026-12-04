@@ -30,5 +30,6 @@ router.post(
 router.get('/sensors', asyncHandler(ctrl.listSensors));
 router.get('/devices', asyncHandler(ctrl.listDevices));
 router.get('/glucose', asyncHandler(ctrl.listRecentGlucose));
+router.get('/logs', asyncHandler(ctrl.listActivityLogs));
 
 module.exports = router;

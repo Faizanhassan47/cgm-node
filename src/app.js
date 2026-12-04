@@ -51,11 +51,15 @@ const {
 } = require('./middlewares/security');
 
 const { accessLog } = require('./middlewares/accessLog');
+const { activityCapture } = require('./middlewares/activityCapture');
 const { globalLimiter, authLimiter } = require('./middlewares/rateLimit');
 const { overloadProtection } = require('./middlewares/overload');
 const { metricsMiddleware } = require('./middlewares/metrics');
 const { pingWithRetry, dbConfig, closePool } = require('./config/db');
 const { attachGlucoseHub } = require('./websocket/glucoseHub');
+const {
+  ensureActivityLogsTable,
+} = require('./services/activity.service');
 
 const {
   startNotificationWorkers,
@@ -405,6 +409,9 @@ function createApp() {
     return parameterProtection(req, res, next);
   });
 
+  // Persist human-readable activity for admin Logs page.
+  app.use(activityCapture());
+
   // ====================================================
   // SYSTEM ROUTES
   // ====================================================
@@ -625,8 +632,13 @@ async function main() {
       const {
         ensureAuthTables,
       } = require('./utils/ensure-auth-tables');
+      const {
+        ensureSensorSessionColumns,
+      } = require('./utils/ensure-sensor-session-columns');
 
       await ensureAuthTables();
+      await ensureSensorSessionColumns();
+      await ensureActivityLogsTable();
     } catch (_) {
       // Non-fatal.
     }

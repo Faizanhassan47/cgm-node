@@ -11,5 +11,6 @@ router.use(requireAuth, requireActiveUser);
 router.post('/activate', asyncHandler(ctrl.activate));
 router.get('/session', asyncHandler(ctrl.session));
 router.post('/ready', asyncHandler(ctrl.ready));
+router.post('/unpair', asyncHandler(ctrl.permanentlyUnpair));
 
 module.exports = router;

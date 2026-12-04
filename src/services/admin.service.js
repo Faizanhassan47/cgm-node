@@ -4,6 +4,7 @@ const { query } = require('../config/db');
 const { HttpError } = require('../middlewares/errors');
 const { hashPassword, makeReferralCode } = require('../utils/crypto');
 const { ensureAuthTables } = require('../utils/ensure-auth-tables');
+const activityService = require('./activity.service');
 const storage = require('./storage.service');
 
 function normalizeRole(role) {
@@ -354,16 +355,20 @@ async function listSensors({ q = '', page = 1, pageSize = 20 } = {}) {
     : '';
   const params = term ? [like, like, like] : [];
 
+  // Sensors has no CreatedAt — do not select it (that was returning empty lists).
+  const countRows = await query(
+    `SELECT COUNT(*) AS total
+     FROM Sensors s
+     LEFT JOIN Users u ON u.Id = s.UserId
+     ${where}`,
+    params,
+  );
+  const total = Number(countRows[0]?.total || 0);
+
+  let rows;
   try {
-    const countRows = await query(
-      `SELECT COUNT(*) AS total
-       FROM Sensors s
-       LEFT JOIN Users u ON u.Id = s.UserId
-       ${where}`,
-      params,
-    );
-    const total = Number(countRows[0]?.total || 0);
-    const rows = await query(
+    // Prefer latest glucose value per sensor when GlucoseMeasurements exists.
+    rows = await query(
       `SELECT
          s.Id AS id,
          s.UserId AS userId,
@@ -373,9 +378,45 @@ async function listSensors({ q = '', page = 1, pageSize = 20 } = {}) {
          s.Status AS status,
          s.IsActive AS isActive,
          s.StartedAt AS startedAt,
+         s.ActivatedAt AS activatedAt,
          s.ExpiresAt AS expiresAt,
          s.LastReadingAt AS lastReadingAt,
-         s.CreatedAt AS createdAt
+         s.DeviceId AS deviceId,
+         g.GlucoseValue AS lastGlucoseValue,
+         g.MeasurementTime AS lastGlucoseAt
+       FROM Sensors s
+       LEFT JOIN Users u ON u.Id = s.UserId
+       LEFT JOIN GlucoseMeasurements g
+         ON g.SensorId = s.Id
+        AND g.MeasurementTime = (
+          SELECT MAX(g2.MeasurementTime)
+          FROM GlucoseMeasurements g2
+          WHERE g2.SensorId = s.Id
+        )
+       ${where}
+       ORDER BY s.IsActive DESC, s.Id DESC
+       LIMIT ? OFFSET ?`,
+      [...params, safeSize, offset],
+    );
+  } catch (err) {
+    console.warn(
+      '[ADMIN] listSensors glucose join failed, falling back:',
+      err?.message || err,
+    );
+    rows = await query(
+      `SELECT
+         s.Id AS id,
+         s.UserId AS userId,
+         u.FullName AS userName,
+         u.Email AS userEmail,
+         s.SensorIdentifier AS sensorIdentifier,
+         s.Status AS status,
+         s.IsActive AS isActive,
+         s.StartedAt AS startedAt,
+         s.ActivatedAt AS activatedAt,
+         s.ExpiresAt AS expiresAt,
+         s.LastReadingAt AS lastReadingAt,
+         s.DeviceId AS deviceId
        FROM Sensors s
        LEFT JOIN Users u ON u.Id = s.UserId
        ${where}
@@ -383,8 +424,25 @@ async function listSensors({ q = '', page = 1, pageSize = 20 } = {}) {
        LIMIT ? OFFSET ?`,
       [...params, safeSize, offset],
     );
-    return {
-      items: rows.map((r) => ({
+  }
+
+  return {
+    items: rows.map((r) => {
+      const started = r.startedAt || r.activatedAt;
+      let sessionLabel = null;
+      if (started) {
+        const startMs = new Date(started).getTime();
+        if (!Number.isNaN(startMs)) {
+          const day = Math.max(
+            1,
+            Math.floor((Date.now() - startMs) / (24 * 60 * 60 * 1000)) + 1,
+          );
+          sessionLabel = `Day ${Math.min(day, 14)} of 14`;
+        }
+      }
+      const lastGlucoseValue =
+        r.lastGlucoseValue == null ? null : Math.round(Number(r.lastGlucoseValue));
+      return {
         id: r.id,
         userId: r.userId,
         userName: r.userName || null,
@@ -392,19 +450,19 @@ async function listSensors({ q = '', page = 1, pageSize = 20 } = {}) {
         sensorIdentifier: r.sensorIdentifier || null,
         status: r.status || null,
         isActive: Boolean(r.isActive),
-        startedAt: r.startedAt,
-        expiresAt: r.expiresAt,
-        lastReadingAt: r.lastReadingAt,
-        createdAt: r.createdAt,
-      })),
-      page: safePage,
-      pageSize: safeSize,
-      total,
-      totalPages: Math.max(1, Math.ceil(total / safeSize)),
-    };
-  } catch {
-    return { items: [], page: safePage, pageSize: safeSize, total: 0, totalPages: 1 };
-  }
+        startedAt: r.startedAt || r.activatedAt || null,
+        expiresAt: r.expiresAt || null,
+        lastReadingAt: r.lastGlucoseAt || r.lastReadingAt || null,
+        lastGlucoseValue,
+        deviceId: r.deviceId || null,
+        sessionLabel,
+      };
+    }),
+    page: safePage,
+    pageSize: safeSize,
+    total,
+    totalPages: Math.max(1, Math.ceil(total / safeSize) || 1),
+  };
 }
 
 async function listDevices({ q = '', page = 1, pageSize = 20 } = {}) {
@@ -472,14 +530,63 @@ async function listDevices({ q = '', page = 1, pageSize = 20 } = {}) {
   }
 }
 
-async function listRecentGlucose({ page = 1, pageSize = 20 } = {}) {
+async function listRecentGlucose({
+  page = 1,
+  pageSize = 25,
+  userId,
+  date,
+  dateFrom,
+  dateTo,
+} = {}) {
   const safePage = Math.max(1, Number(page) || 1);
-  const safeSize = Math.min(100, Math.max(1, Number(pageSize) || 20));
+  const safeSize = Math.min(100, Math.max(1, Number(pageSize) || 25));
   const offset = (safePage - 1) * safeSize;
+
+  const where = [];
+  const params = [];
+
+  const uid = Number(userId);
+  if (Number.isFinite(uid) && uid > 0) {
+    where.push('g.UserId = ?');
+    params.push(uid);
+  }
+
+  // Single calendar day filter (YYYY-MM-DD) → [day 00:00, next day 00:00)
+  const day = String(date || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+    where.push('g.MeasurementTime >= ? AND g.MeasurementTime < DATE_ADD(?, INTERVAL 1 DAY)');
+    params.push(`${day} 00:00:00`, `${day} 00:00:00`);
+  } else {
+    const from = String(dateFrom || '').trim();
+    const to = String(dateTo || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(from)) {
+      where.push('g.MeasurementTime >= ?');
+      params.push(`${from} 00:00:00`);
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+      where.push('g.MeasurementTime < DATE_ADD(?, INTERVAL 1 DAY)');
+      params.push(`${to} 00:00:00`);
+    }
+  }
+
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
   // GlucoseMeasurements typically keys on (SensorId, MeasurementTime) — no Id column.
   try {
-    // Avoid full-table COUNT on large histories; approximate from a capped scan window.
+    let total;
+    if (where.length) {
+      const countRows = await query(
+        `SELECT COUNT(*) AS total
+         FROM GlucoseMeasurements g
+         ${whereSql}`,
+        params,
+      );
+      total = Number(countRows[0]?.total || 0);
+    } else {
+      // Unfiltered table can be huge — avoid full COUNT; soft-total from page fill.
+      total = null;
+    }
+
     const rows = await query(
       `SELECT
          g.UserId AS userId,
@@ -492,16 +599,18 @@ async function listRecentGlucose({ page = 1, pageSize = 20 } = {}) {
          g.Source AS source
        FROM GlucoseMeasurements g
        LEFT JOIN Users u ON u.Id = g.UserId
+       ${whereSql}
        ORDER BY g.MeasurementTime DESC
        LIMIT ? OFFSET ?`,
-      [safeSize, offset],
+      [...params, safeSize, offset],
     );
 
-    // Soft total: if we got a full page, there is at least another page.
-    const total =
-      rows.length < safeSize
-        ? offset + rows.length
-        : offset + rows.length + 1;
+    if (total == null) {
+      total =
+        rows.length < safeSize
+          ? offset + rows.length
+          : offset + rows.length + safeSize;
+    }
 
     return {
       items: rows.map((r, i) => ({
@@ -519,12 +628,20 @@ async function listRecentGlucose({ page = 1, pageSize = 20 } = {}) {
       page: safePage,
       pageSize: safeSize,
       total,
-      totalPages: Math.max(1, Math.ceil(total / safeSize)),
+      totalPages: Math.max(1, Math.ceil(total / safeSize) || 1),
+      filters: {
+        userId: Number.isFinite(uid) && uid > 0 ? uid : null,
+        date: /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : null,
+      },
     };
   } catch (err) {
     console.error('[ADMIN] listRecentGlucose failed:', err?.message || err);
     throw err;
   }
+}
+
+async function listActivityLogs(opts = {}) {
+  return activityService.listActivityLogs(opts);
 }
 
 module.exports = {
@@ -536,4 +653,5 @@ module.exports = {
   listSensors,
   listDevices,
   listRecentGlucose,
+  listActivityLogs,
 };

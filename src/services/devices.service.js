@@ -46,15 +46,50 @@ async function one(userId, id) {
   return view(await owned(id, userId));
 }
 
+/** Strip separators so `E2:78:E7:BD:06:93` matches `E278E7BD0693`. */
+function normalizeBleKey(value) {
+  return String(value || '')
+    .replace(/[^a-fA-F0-9]/g, '')
+    .toUpperCase();
+}
+
+/**
+ * Find an active CGMDevices row for this user by SerialNumber or BleDeviceName.
+ * Used to decide warm-up: known BLE → skip countdown; new BLE → show it.
+ */
+async function findByBleOrSerial(userId, identity) {
+  const key = normalizeBleKey(identity);
+  if (!key) return null;
+  const rows = await query(
+    `SELECT * FROM CGMDevices
+     WHERE UserId=? AND IsActive=1
+       AND (
+         REPLACE(UPPER(COALESCE(SerialNumber, '')), ':', '') = ?
+         OR REPLACE(UPPER(COALESCE(BleDeviceName, '')), ':', '') = ?
+         OR REPLACE(UPPER(COALESCE(BleDeviceName, '')), ':', '') = REPLACE(?, ':', '')
+       )
+     ORDER BY Id DESC
+     LIMIT 1`,
+    [userId, key, key, key],
+  );
+  return rows[0] || null;
+}
+
 async function register(userId, body) {
   const serial = body.serialNumber || null;
+  const ble = body.bleDeviceName || null;
   let device = null;
+
   if (serial) {
     const rows = await query(
       'SELECT * FROM CGMDevices WHERE SerialNumber=? AND UserId=? LIMIT 1',
       [serial, userId],
     );
     device = rows[0] || null;
+  }
+  // Also match by BLE MAC when serial differs or was empty.
+  if (!device && (ble || serial)) {
+    device = await findByBleOrSerial(userId, ble || serial);
   }
 
   if (device) {
@@ -63,6 +98,7 @@ async function register(userId, body) {
         DeviceName=COALESCE(?, DeviceName),
         DeviceType=COALESCE(?, DeviceType),
         DeviceModel=COALESCE(?, DeviceModel),
+        SerialNumber=COALESCE(?, SerialNumber),
         BleDeviceName=COALESCE(?, BleDeviceName),
         FirmwareVersion=COALESCE(?, FirmwareVersion),
         BatteryVoltageMv=COALESCE(?, BatteryVoltageMv),
@@ -77,14 +113,16 @@ async function register(userId, body) {
         body.deviceName || null,
         body.deviceType || null,
         body.deviceModel || null,
-        body.bleDeviceName || null,
+        serial,
+        ble,
         body.firmwareVersion || null,
         body.batteryVoltageMv ?? null,
         body.batteryPercentage ?? null,
         device.Id,
       ],
     );
-    return view(await owned(device.Id, userId));
+    // Existing BLE/serial for this account → client must skip Home warm-up timer.
+    return { ...view(await owned(device.Id, userId)), isKnownDevice: true };
   }
 
   const result = await query(
@@ -98,13 +136,14 @@ async function register(userId, body) {
       body.deviceType || 'Disposable',
       body.deviceModel || 'G-AA',
       serial,
-      body.bleDeviceName || null,
+      ble,
       body.firmwareVersion || null,
       body.batteryVoltageMv ?? null,
       body.batteryPercentage ?? null,
     ],
   );
-  return view(await owned(result.insertId, userId));
+  // Brand-new BLE id → show cooldown and create sensor_sessions warm-up.
+  return { ...view(await owned(result.insertId, userId)), isKnownDevice: false };
 }
 
 async function updateStatus(userId, id, body) {

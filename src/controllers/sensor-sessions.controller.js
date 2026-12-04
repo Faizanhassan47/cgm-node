@@ -14,4 +14,8 @@ async function ready(req, res) {
   res.json(await sessions.markReady(req.user.sub, req.body || {}));
 }
 
-module.exports = { activate, session, ready };
+async function permanentlyUnpair(req, res) {
+  res.json(await sessions.permanentlyUnpair(req.user.sub, req.body || {}));
+}
+
+module.exports = { activate, session, ready, permanentlyUnpair };

@@ -21,6 +21,23 @@ const {
 } = require('../utils/mail');
 const storage = require('./storage.service');
 const { ensureAuthTables } = require('../utils/ensure-auth-tables');
+const { recordActivitySafe } = require('./activity.service');
+
+function logAuthActivity(user, action, summary, extra = {}) {
+  if (!user?.Id) return;
+  recordActivitySafe({
+    userId: user.Id,
+    actorEmail: user.Email || null,
+    actorName: user.FullName || null,
+    category: 'auth',
+    action,
+    summary,
+    method: 'POST',
+    path: extra.path || null,
+    statusCode: 200,
+    details: extra.details || null,
+  });
+}
 
 async function authResponse(user, deviceId) {
   const profiles = await query(
@@ -233,6 +250,9 @@ async function verifyEmail(body) {
       [pending.Id],
     );
     const user = await findUserById(userId);
+    logAuthActivity(user, 'register', 'Registered a new account', {
+      path: '/api/Auth/verify-email',
+    });
     return authResponse(user);
   }
 
@@ -255,6 +275,9 @@ async function verifyEmail(body) {
     [rows[0].Id],
   );
   user.EmailVerified = 1;
+  logAuthActivity(user, 'verify_email', 'Verified email', {
+    path: '/api/Auth/verify-email',
+  });
   return authResponse(user);
 }
 
@@ -329,6 +352,10 @@ async function login(body) {
     'UPDATE Users SET LastLoginAt=UTC_TIMESTAMP(), LastLoginDeviceId=?, LastLoginDeviceInfo=? WHERE Id=?',
     [body.deviceId || null, body.deviceInfo || null, user.Id],
   ).catch(() => undefined);
+  logAuthActivity(user, 'login', 'Signed in', {
+    path: '/api/Auth/login',
+    details: { deviceInfo: body.deviceInfo || null },
+  });
   return authResponse(user, body.deviceId);
 }
 
@@ -627,6 +654,9 @@ async function social(body) {
       ],
     );
     user = await findUserById(userId);
+    logAuthActivity(user, 'social_login', 'Signed up with Google', {
+      path: '/api/Auth/social',
+    });
   } else {
     await query(
       `UPDATE Users SET GoogleSubjectId=?, EmailVerified=1, LastLoginAt=UTC_TIMESTAMP(),
@@ -652,6 +682,9 @@ async function social(body) {
       }
     }
     user = await findUserById(user.Id);
+    logAuthActivity(user, 'social_login', 'Signed in with Google', {
+      path: '/api/Auth/social',
+    });
   }
 
   return authResponse(user, body.deviceId);
