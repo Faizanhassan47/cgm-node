@@ -26,7 +26,7 @@ function signAccessToken(user, deviceId) {
       name: user.FullName ?? user.fullName,
       auth_provider: user.AuthProvider ?? user.authProvider,
       email_verified: Boolean(user.EmailVerified ?? user.emailVerified),
-      role: 'Patient',
+      role: String(user.Role ?? user.role ?? 'User'),
       token_version: Number(user.TokenVersion ?? user.tokenVersion ?? 0),
       device_id: deviceId || 'unknown',
     },
@@ -86,6 +86,7 @@ function requireAuth(req, _res, next) {
     req.user = {
       sub: Number(payload.sub),
       email: payload.email,
+      role: String(payload.role || 'User'),
       tokenVersion: payload.token_version,
       deviceId: payload.device_id,
     };
@@ -208,12 +209,30 @@ async function requireActiveUser(req, _res, next) {
   }
 }
 
+/** Admin-only guard — Role is checked from DB so demotions take effect immediately. */
+async function requireAdmin(req, _res, next) {
+  try {
+    const rows = await query('SELECT Role FROM Users WHERE Id=? LIMIT 1', [
+      req.user.sub,
+    ]);
+    const role = String(rows[0]?.Role || '').trim().toLowerCase();
+    if (role !== 'admin') {
+      return next(new HttpError(403, 'Admin access required.'));
+    }
+    req.user.role = 'Admin';
+    return next();
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   signAccessToken,
   signRefreshToken,
   verifyToken,
   requireAuth,
   requireActiveUser,
+  requireAdmin,
   requireSelfParam,
   jwtOptions,
   invalidateActiveUserCache,

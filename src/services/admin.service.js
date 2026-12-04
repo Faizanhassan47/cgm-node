@@ -1,0 +1,539 @@
+'use strict';
+
+const { query } = require('../config/db');
+const { HttpError } = require('../middlewares/errors');
+const { hashPassword, makeReferralCode } = require('../utils/crypto');
+const { ensureAuthTables } = require('../utils/ensure-auth-tables');
+const storage = require('./storage.service');
+
+function normalizeRole(role) {
+  const r = String(role || 'User').trim().toLowerCase();
+  if (r === 'admin') return 'Admin';
+  if (r === 'user') return 'User';
+  throw new HttpError(400, 'Role must be User or Admin.');
+}
+
+async function stats() {
+  await ensureAuthTables();
+  const [userStats] = await query(
+    `SELECT
+       COUNT(*) AS totalUsers,
+       SUM(CASE WHEN IsActive=1 THEN 1 ELSE 0 END) AS activeUsers,
+       SUM(CASE WHEN IsActive=0 THEN 1 ELSE 0 END) AS inactiveUsers,
+       SUM(CASE WHEN LOWER(COALESCE(Role,'User'))='admin' THEN 1 ELSE 0 END) AS adminUsers,
+       SUM(CASE WHEN LOWER(COALESCE(Role,'User'))<>'admin' THEN 1 ELSE 0 END) AS patientUsers,
+       SUM(CASE WHEN AuthProvider='Google' THEN 1 ELSE 0 END) AS googleUsers,
+       SUM(CASE WHEN AuthProvider<>'Google' OR AuthProvider IS NULL THEN 1 ELSE 0 END) AS emailUsers
+     FROM Users`,
+  );
+  let sensorStats = {
+    totalSensors: 0,
+    activeSensors: 0,
+    inactiveSensors: 0,
+    expiredSensors: 0,
+  };
+  try {
+    const [row] = await query(
+      `SELECT
+         COUNT(*) AS totalSensors,
+         SUM(CASE WHEN IsActive=1 AND Status<>'Expired' THEN 1 ELSE 0 END) AS activeSensors,
+         SUM(CASE WHEN IsActive=0 AND (Status IS NULL OR Status<>'Expired') THEN 1 ELSE 0 END) AS inactiveSensors,
+         SUM(CASE WHEN Status='Expired' THEN 1 ELSE 0 END) AS expiredSensors
+       FROM Sensors`,
+    );
+    sensorStats = row || sensorStats;
+  } catch {
+    // Sensors table may be missing in some environments.
+  }
+
+  const totalUsers = Number(userStats?.totalUsers || 0);
+  const activeUsers = Number(userStats?.activeUsers || 0);
+  const totalSensors = Number(sensorStats?.totalSensors || 0);
+  const activeSensors = Number(sensorStats?.activeSensors || 0);
+
+  return {
+    totalUsers,
+    activeUsers,
+    inactiveUsers: Number(userStats?.inactiveUsers || Math.max(0, totalUsers - activeUsers)),
+    adminUsers: Number(userStats?.adminUsers || 0),
+    patientUsers: Number(userStats?.patientUsers || 0),
+    googleUsers: Number(userStats?.googleUsers || 0),
+    emailUsers: Number(userStats?.emailUsers || 0),
+    totalSensors,
+    activeSensors,
+    inactiveSensors: Number(sensorStats?.inactiveSensors || 0),
+    expiredSensors: Number(sensorStats?.expiredSensors || 0),
+  };
+}
+
+async function listUsers({ q = '', page = 1, pageSize = 20 } = {}) {
+  await ensureAuthTables();
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeSize = Math.min(100, Math.max(1, Number(pageSize) || 20));
+  const offset = (safePage - 1) * safeSize;
+  const term = String(q || '').trim();
+  const like = `%${term}%`;
+
+  const where = term
+    ? 'WHERE u.Email LIKE ? OR u.FullName LIKE ?'
+    : '';
+  const params = term ? [like, like] : [];
+
+  const countRows = await query(
+    `SELECT COUNT(*) AS total FROM Users u ${where}`,
+    params,
+  );
+  const total = Number(countRows[0]?.total || 0);
+
+  const rows = await query(
+    `SELECT
+       u.Id AS id,
+       u.FullName AS fullName,
+       u.Email AS email,
+       COALESCE(u.Role, 'User') AS role,
+       u.IsActive AS isActive,
+       u.AuthProvider AS authProvider,
+       u.EmailVerified AS emailVerified,
+       u.LastLoginAt AS lastLoginAt,
+       u.LastLoginDeviceInfo AS lastLoginDeviceInfo,
+       u.CreatedAt AS createdAt,
+       COALESCE(p.ProfileCompleted, 0) AS profileCompleted,
+       p.PhoneNumber AS phoneNumber
+     FROM Users u
+     LEFT JOIN PatientProfile p ON p.UserId = u.Id
+     ${where}
+     ORDER BY u.Id DESC
+     LIMIT ? OFFSET ?`,
+    [...params, safeSize, offset],
+  );
+
+  return {
+    items: rows.map((r) => ({
+      id: r.id,
+      fullName: r.fullName,
+      email: r.email,
+      role: r.role || 'User',
+      isActive: Boolean(r.isActive),
+      authProvider: r.authProvider || 'Email',
+      emailVerified: Boolean(r.emailVerified),
+      lastLoginAt: r.lastLoginAt,
+      lastLoginDeviceInfo: r.lastLoginDeviceInfo,
+      createdAt: r.createdAt,
+      profileCompleted: Boolean(r.profileCompleted),
+      phoneNumber: r.phoneNumber || null,
+    })),
+    page: safePage,
+    pageSize: safeSize,
+    total,
+    totalPages: Math.max(1, Math.ceil(total / safeSize)),
+  };
+}
+
+async function getUser(userId) {
+  await ensureAuthTables();
+  const id = Number(userId);
+  if (!Number.isFinite(id)) throw new HttpError(400, 'Invalid user id.');
+
+  const users = await query(
+    `SELECT Id, FullName, Email, Role, AuthProvider, EmailVerified, IsActive,
+            ReferralCode, LastLoginAt, LastLoginDeviceId, LastLoginDeviceInfo,
+            ProfilePictureUrl, CreatedAt, UpdatedAt, GoogleSubjectId
+     FROM Users WHERE Id=? LIMIT 1`,
+    [id],
+  );
+  if (!users.length) throw new HttpError(404, 'User not found.');
+  const user = users[0];
+
+  const profiles = await query(
+    'SELECT * FROM PatientProfile WHERE UserId=? LIMIT 1',
+    [id],
+  );
+  const profile = profiles[0] || {};
+
+  let profilePictureUrl = null;
+  const avatarKey =
+    storage.uploadedAvatarKey(profile.ProfilePictureUrl) ||
+    storage.uploadedAvatarKey(user.ProfilePictureUrl);
+  if (avatarKey) {
+    profilePictureUrl = await storage.getDisplayUrl(avatarKey);
+  } else {
+    for (const candidate of [profile.ProfilePictureUrl, user.ProfilePictureUrl]) {
+      const url = String(candidate || '').trim();
+      if (url.startsWith('https://') || url.startsWith('http://')) {
+        profilePictureUrl = url;
+        break;
+      }
+    }
+  }
+
+  let devices = [];
+  try {
+    const deviceRows = await query(
+      `SELECT Id, DeviceName, DeviceType, DeviceModel, SerialNumber, ConnectionStatus,
+              IsActive, LastConnectedAt, CreatedAt
+       FROM CGMDevices WHERE UserId=? ORDER BY IsActive DESC, Id DESC LIMIT 10`,
+      [id],
+    );
+    devices = deviceRows.map((d) => ({
+      id: d.Id,
+      name: d.DeviceName || d.DeviceModel || d.SerialNumber || `Device ${d.Id}`,
+      deviceType: d.DeviceType || null,
+      model: d.DeviceModel || null,
+      serialNumber: d.SerialNumber || null,
+      connectionStatus: d.ConnectionStatus || null,
+      isActive: Boolean(d.IsActive),
+      lastSeenAt: d.LastConnectedAt || null,
+      createdAt: d.CreatedAt || null,
+    }));
+  } catch {
+    devices = [];
+  }
+
+  let sensors = [];
+  try {
+    const sensorRows = await query(
+      `SELECT Id, SensorIdentifier, Status, IsActive, StartedAt, ExpiresAt, ActivatedAt, CreatedAt
+       FROM Sensors WHERE UserId=? ORDER BY IsActive DESC, Id DESC LIMIT 10`,
+      [id],
+    );
+    sensors = sensorRows.map((s) => {
+      const started = s.StartedAt || s.ActivatedAt;
+      let dayLabel = null;
+      if (started) {
+        const startMs = new Date(started).getTime();
+        if (!Number.isNaN(startMs)) {
+          const day = Math.max(
+            1,
+            Math.floor((Date.now() - startMs) / (24 * 60 * 60 * 1000)) + 1,
+          );
+          dayLabel = `Day ${Math.min(day, 14)} of 14`;
+        }
+      }
+      return {
+        id: s.Id,
+        sensorIdentifier: s.SensorIdentifier || null,
+        status: s.Status || null,
+        isActive: Boolean(s.IsActive),
+        startedAt: started || null,
+        expiresAt: s.ExpiresAt || null,
+        createdAt: s.CreatedAt || null,
+        sessionLabel: dayLabel,
+      };
+    });
+  } catch {
+    sensors = [];
+  }
+
+  return {
+    id: user.Id,
+    fullName: user.FullName,
+    email: user.Email,
+    role: String(user.Role || 'User'),
+    authProvider: user.AuthProvider || 'Email',
+    emailVerified: Boolean(user.EmailVerified),
+    isActive: Boolean(user.IsActive),
+    referralCode: user.ReferralCode || '',
+    lastLoginAt: user.LastLoginAt,
+    lastLoginDeviceId: user.LastLoginDeviceId,
+    lastLoginDeviceInfo: user.LastLoginDeviceInfo,
+    createdAt: user.CreatedAt,
+    updatedAt: user.UpdatedAt,
+    googleLinked: Boolean(user.GoogleSubjectId),
+    profilePictureUrl,
+    devices,
+    sensors,
+    profile: {
+      phoneNumber: profile.PhoneNumber || null,
+      dateOfBirth: profile.DateOfBirth || null,
+      gender: profile.Gender || null,
+      preferredGlucoseUnit: profile.PreferredGlucoseUnit || 'mg/dL',
+      language: profile.Language || 'English',
+      theme: profile.Theme || 'System',
+      profileCompleted: Boolean(profile.ProfileCompleted),
+      targetLow: Number(profile.TargetLow ?? 80),
+      targetHigh: Number(profile.TargetHigh ?? 130),
+      urgentLowThreshold: Number(profile.UrgentLowThreshold ?? 55),
+      urgentHighThreshold: Number(profile.UrgentHighThreshold ?? 250),
+      bedTime: profile.BedTime || '22:00',
+      wakeTime: profile.WakeTime || '07:00',
+      nightLowThreshold: Number(profile.NightLowThreshold ?? 70),
+      nightHighThreshold: Number(profile.NightHighThreshold ?? 160),
+      nightAlertsEnabled: Boolean(profile.NightAlertsEnabled ?? true),
+      pushNotificationsEnabled: Boolean(profile.PushNotificationsEnabled ?? true),
+      criticalGlucoseAlertsEnabled: Boolean(
+        profile.CriticalGlucoseAlertsEnabled ?? true,
+      ),
+    },
+  };
+}
+
+async function createUser(body) {
+  await ensureAuthTables();
+  const email = String(body.email || '').trim().toLowerCase();
+  const fullName = String(body.fullName || '').trim();
+  const password = String(body.password || '');
+  const role = normalizeRole(body.role);
+
+  if (!email || !fullName || !password) {
+    throw new HttpError(400, 'fullName, email, and password are required.');
+  }
+  if (password.length < 8 || password.length > 128) {
+    throw new HttpError(400, 'Password must be 8–128 characters.');
+  }
+
+  const existing = await query('SELECT Id FROM Users WHERE Email=? LIMIT 1', [
+    email,
+  ]);
+  if (existing.length) {
+    throw new HttpError(400, 'An account with this email already exists.');
+  }
+
+  const passwordHash = await hashPassword(password);
+  const result = await query(
+    `INSERT INTO Users(
+       FullName,Email,PasswordHash,AuthProvider,EmailVerified,IsActive,Role,
+       ReferralCode,TokenVersion,LastLoginAt,CreatedAt
+     ) VALUES(?,?,?,'Email',1,1,?,?,0,NULL,UTC_TIMESTAMP())`,
+    [fullName, email, passwordHash, role, makeReferralCode()],
+  );
+  const userId = result.insertId;
+
+  await query(
+    `INSERT INTO PatientProfile(
+       UserId,PreferredGlucoseUnit,Language,Theme,ProfileCompleted,CreatedAt
+     ) VALUES(?,'mg/dL','English','System',0,UTC_TIMESTAMP())`,
+    [userId],
+  );
+
+  return {
+    success: true,
+    message: `${role} account created.`,
+    user: await getUser(userId),
+  };
+}
+
+async function resetPassword(userId, body) {
+  await ensureAuthTables();
+  const id = Number(userId);
+  if (!Number.isFinite(id)) throw new HttpError(400, 'Invalid user id.');
+
+  const newPassword = String(body.newPassword || '');
+  if (newPassword.length < 8 || newPassword.length > 128) {
+    throw new HttpError(400, 'Password must be 8–128 characters.');
+  }
+
+  const users = await query(
+    'SELECT Id, Role, IsActive FROM Users WHERE Id=? LIMIT 1',
+    [id],
+  );
+  if (!users.length) throw new HttpError(404, 'User not found.');
+
+  const hash = await hashPassword(newPassword);
+  await query(
+    `UPDATE Users
+     SET PasswordHash=?, AccessToken=NULL, TokenVersion=TokenVersion+1,
+         UpdatedAt=UTC_TIMESTAMP()
+     WHERE Id=?`,
+    [hash, id],
+  );
+
+  return {
+    success: true,
+    message: 'Password reset successfully. The user must sign in again.',
+  };
+}
+
+async function listSensors({ q = '', page = 1, pageSize = 20 } = {}) {
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeSize = Math.min(100, Math.max(1, Number(pageSize) || 20));
+  const offset = (safePage - 1) * safeSize;
+  const term = String(q || '').trim();
+  const like = `%${term}%`;
+  const where = term
+    ? 'WHERE s.SensorIdentifier LIKE ? OR u.Email LIKE ? OR u.FullName LIKE ?'
+    : '';
+  const params = term ? [like, like, like] : [];
+
+  try {
+    const countRows = await query(
+      `SELECT COUNT(*) AS total
+       FROM Sensors s
+       LEFT JOIN Users u ON u.Id = s.UserId
+       ${where}`,
+      params,
+    );
+    const total = Number(countRows[0]?.total || 0);
+    const rows = await query(
+      `SELECT
+         s.Id AS id,
+         s.UserId AS userId,
+         u.FullName AS userName,
+         u.Email AS userEmail,
+         s.SensorIdentifier AS sensorIdentifier,
+         s.Status AS status,
+         s.IsActive AS isActive,
+         s.StartedAt AS startedAt,
+         s.ExpiresAt AS expiresAt,
+         s.LastReadingAt AS lastReadingAt,
+         s.CreatedAt AS createdAt
+       FROM Sensors s
+       LEFT JOIN Users u ON u.Id = s.UserId
+       ${where}
+       ORDER BY s.IsActive DESC, s.Id DESC
+       LIMIT ? OFFSET ?`,
+      [...params, safeSize, offset],
+    );
+    return {
+      items: rows.map((r) => ({
+        id: r.id,
+        userId: r.userId,
+        userName: r.userName || null,
+        userEmail: r.userEmail || null,
+        sensorIdentifier: r.sensorIdentifier || null,
+        status: r.status || null,
+        isActive: Boolean(r.isActive),
+        startedAt: r.startedAt,
+        expiresAt: r.expiresAt,
+        lastReadingAt: r.lastReadingAt,
+        createdAt: r.createdAt,
+      })),
+      page: safePage,
+      pageSize: safeSize,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / safeSize)),
+    };
+  } catch {
+    return { items: [], page: safePage, pageSize: safeSize, total: 0, totalPages: 1 };
+  }
+}
+
+async function listDevices({ q = '', page = 1, pageSize = 20 } = {}) {
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeSize = Math.min(100, Math.max(1, Number(pageSize) || 20));
+  const offset = (safePage - 1) * safeSize;
+  const term = String(q || '').trim();
+  const like = `%${term}%`;
+  const where = term
+    ? `WHERE d.DeviceName LIKE ? OR d.SerialNumber LIKE ? OR d.DeviceModel LIKE ?
+         OR u.Email LIKE ? OR u.FullName LIKE ?`
+    : '';
+  const params = term ? [like, like, like, like, like] : [];
+
+  try {
+    const countRows = await query(
+      `SELECT COUNT(*) AS total
+       FROM CGMDevices d
+       LEFT JOIN Users u ON u.Id = d.UserId
+       ${where}`,
+      params,
+    );
+    const total = Number(countRows[0]?.total || 0);
+    const rows = await query(
+      `SELECT
+         d.Id AS id,
+         d.UserId AS userId,
+         u.FullName AS userName,
+         u.Email AS userEmail,
+         d.DeviceName AS deviceName,
+         d.DeviceModel AS deviceModel,
+         d.SerialNumber AS serialNumber,
+         d.ConnectionStatus AS connectionStatus,
+         d.IsActive AS isActive,
+         d.LastConnectedAt AS lastConnectedAt,
+         d.CreatedAt AS createdAt
+       FROM CGMDevices d
+       LEFT JOIN Users u ON u.Id = d.UserId
+       ${where}
+       ORDER BY d.IsActive DESC, d.Id DESC
+       LIMIT ? OFFSET ?`,
+      [...params, safeSize, offset],
+    );
+    return {
+      items: rows.map((r) => ({
+        id: r.id,
+        userId: r.userId,
+        userName: r.userName || null,
+        userEmail: r.userEmail || null,
+        deviceName: r.deviceName || null,
+        deviceModel: r.deviceModel || null,
+        serialNumber: r.serialNumber || null,
+        connectionStatus: r.connectionStatus || null,
+        isActive: Boolean(r.isActive),
+        lastConnectedAt: r.lastConnectedAt,
+        createdAt: r.createdAt,
+      })),
+      page: safePage,
+      pageSize: safeSize,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / safeSize)),
+    };
+  } catch {
+    return { items: [], page: safePage, pageSize: safeSize, total: 0, totalPages: 1 };
+  }
+}
+
+async function listRecentGlucose({ page = 1, pageSize = 20 } = {}) {
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeSize = Math.min(100, Math.max(1, Number(pageSize) || 20));
+  const offset = (safePage - 1) * safeSize;
+
+  // GlucoseMeasurements typically keys on (SensorId, MeasurementTime) — no Id column.
+  try {
+    // Avoid full-table COUNT on large histories; approximate from a capped scan window.
+    const rows = await query(
+      `SELECT
+         g.UserId AS userId,
+         u.FullName AS userName,
+         u.Email AS userEmail,
+         g.SensorId AS sensorId,
+         g.GlucoseValue AS glucoseValue,
+         g.MeasurementTime AS measurementTime,
+         g.ReceivedAt AS receivedAt,
+         g.Source AS source
+       FROM GlucoseMeasurements g
+       LEFT JOIN Users u ON u.Id = g.UserId
+       ORDER BY g.MeasurementTime DESC
+       LIMIT ? OFFSET ?`,
+      [safeSize, offset],
+    );
+
+    // Soft total: if we got a full page, there is at least another page.
+    const total =
+      rows.length < safeSize
+        ? offset + rows.length
+        : offset + rows.length + 1;
+
+    return {
+      items: rows.map((r, i) => ({
+        id: `${r.sensorId || 's'}-${r.measurementTime || i}-${r.userId || 0}`,
+        userId: r.userId,
+        userName: r.userName || null,
+        userEmail: r.userEmail || null,
+        sensorId: r.sensorId,
+        glucoseValue:
+          r.glucoseValue == null ? null : Math.round(Number(r.glucoseValue)),
+        measurementTime: r.measurementTime,
+        receivedAt: r.receivedAt || null,
+        source: r.source || null,
+      })),
+      page: safePage,
+      pageSize: safeSize,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / safeSize)),
+    };
+  } catch (err) {
+    console.error('[ADMIN] listRecentGlucose failed:', err?.message || err);
+    throw err;
+  }
+}
+
+module.exports = {
+  stats,
+  listUsers,
+  getUser,
+  createUser,
+  resetPassword,
+  listSensors,
+  listDevices,
+  listRecentGlucose,
+};

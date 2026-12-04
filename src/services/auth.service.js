@@ -55,9 +55,11 @@ async function authResponse(user, deviceId) {
       id: user.Id,
       fullName: user.FullName,
       email: user.Email,
+      role: String(user.Role || 'User'),
       authProvider: user.AuthProvider,
       hasPassword: Boolean(user.PasswordHash),
       emailVerified: Boolean(user.EmailVerified),
+      isActive: Boolean(user.IsActive),
       profileCompleted: Boolean(profile.ProfileCompleted),
       preferredGlucoseUnit: profile.PreferredGlucoseUnit || 'mg/dL',
       referralCode: user.ReferralCode,
@@ -76,6 +78,26 @@ async function findUserByEmail(email) {
 async function findUserById(id) {
   const rows = await query('SELECT * FROM Users WHERE Id=? LIMIT 1', [id]);
   return rows[0] || null;
+}
+
+/** True when the request comes from the Flutter mobile app. */
+function isMobileAppClient(body) {
+  const info = String(body?.deviceInfo || '').toLowerCase();
+  return (
+    info.includes('flutter') ||
+    info.includes('circle flutter') ||
+    info.includes('mobile')
+  );
+}
+
+/**
+ * Users.Role for new accounts. Mobile app signups always get "User".
+ * Clients cannot self-assign Admin.
+ */
+function resolveSignupRole(body) {
+  if (isMobileAppClient(body)) return 'User';
+  // Patient auth signup path also defaults to User (Admin is set manually).
+  return 'User';
 }
 
 function logOtp(kind, email, otp) {
@@ -178,14 +200,19 @@ async function verifyEmail(body) {
       await query('DELETE FROM Users WHERE Id=?', [clash.Id]);
     }
 
+    await ensureAuthTables();
+    const role = resolveSignupRole(body);
+    const deviceInfo = body.deviceInfo || null;
     const result = await query(
-      `INSERT INTO Users(FullName,Email,PasswordHash,AuthProvider,EmailVerified,IsActive,ReferralCode,TokenVersion,LastLoginAt,CreatedAt)
-       VALUES(?,?,?,'Email',1,1,?,0,UTC_TIMESTAMP(),UTC_TIMESTAMP())`,
+      `INSERT INTO Users(FullName,Email,PasswordHash,AuthProvider,EmailVerified,IsActive,Role,ReferralCode,TokenVersion,LastLoginAt,LastLoginDeviceInfo,CreatedAt)
+       VALUES(?,?,?,'Email',1,1,?,?,0,UTC_TIMESTAMP(),?,UTC_TIMESTAMP())`,
       [
         String(pending.FullName || '').trim(),
         email,
         pending.PasswordHash,
+        role,
         makeReferralCode(),
+        deviceInfo,
       ],
     );
     const userId = result.insertId;
@@ -451,7 +478,9 @@ async function verifyReset(body) {
 async function resetPassword(body) {
   await ensureAuthTables();
   const email = String(body.email || '').trim().toLowerCase();
-  const tokenOrCode = String(body.tokenOrCode || body.token || '').trim();
+  const tokenOrCode = String(
+    body.tokenOrCode || body.token || body.code || '',
+  ).trim();
   const newPassword = String(body.newPassword || '');
   if (!tokenOrCode || !newPassword) {
     throw new HttpError(400, 'Reset token or code is required.');
@@ -564,14 +593,17 @@ async function social(body) {
     picture.startsWith('https://') || picture.startsWith('http://') ? picture : '';
 
   if (!user) {
+    await ensureAuthTables();
     const fullName = String(body.fullName || google.name || email.split('@')[0]).trim();
+    const role = resolveSignupRole(body);
     const result = await query(
-      `INSERT INTO Users(FullName,Email,PasswordHash,AuthProvider,GoogleSubjectId,EmailVerified,IsActive,ReferralCode,TokenVersion,CreatedAt,LastLoginAt,LastLoginDeviceId,LastLoginDeviceInfo,ProfilePictureUrl)
-       VALUES(?,?,NULL,'Google',?,1,1,?,0,UTC_TIMESTAMP(),UTC_TIMESTAMP(),?,?,?)`,
+      `INSERT INTO Users(FullName,Email,PasswordHash,AuthProvider,GoogleSubjectId,EmailVerified,IsActive,Role,ReferralCode,TokenVersion,CreatedAt,LastLoginAt,LastLoginDeviceId,LastLoginDeviceInfo,ProfilePictureUrl)
+       VALUES(?,?,NULL,'Google',?,1,1,?,?,0,UTC_TIMESTAMP(),UTC_TIMESTAMP(),?,?,?)`,
       [
         fullName,
         email,
         google.sub,
+        role,
         makeReferralCode(),
         body.deviceId || null,
         body.deviceInfo || null,

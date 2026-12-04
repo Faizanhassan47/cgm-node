@@ -71,6 +71,12 @@ async function ensureAuthTables() {
     'VARCHAR(1024) NULL',
   );
   await addColumnIfMissing('Users', 'UpdatedAt', 'DATETIME NULL');
+  // Patient / mobile signups default to Role = User (Admin is assigned separately).
+  await addColumnIfMissing(
+    'Users',
+    'Role',
+    "VARCHAR(32) NOT NULL DEFAULT 'User'",
+  );
 
   ensured = true;
 }

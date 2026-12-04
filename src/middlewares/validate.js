@@ -45,11 +45,18 @@ const authValidators = {
   ],
   resetPassword: [
     body('email').isEmail().withMessage('Valid email required.').normalizeEmail(),
-    body('code').isString().notEmpty().withMessage('Code required.'),
     body('newPassword')
       .isString()
       .isLength({ min: 8, max: 128 })
       .withMessage('Password must be 8–128 characters.'),
+    // App may send OTP as `code`, or the verified reset token as `token` / `tokenOrCode`.
+    body().custom((_, { req }) => {
+      const value = req.body?.code ?? req.body?.token ?? req.body?.tokenOrCode;
+      if (value == null || String(value).trim() === '') {
+        throw new Error('Code or reset token required.');
+      }
+      return true;
+    }),
     validate,
   ],
   changePassword: [
@@ -67,4 +74,38 @@ const authValidators = {
   ],
 };
 
-module.exports = { validate, authValidators };
+const adminValidators = {
+  createUser: [
+    body('email').isEmail().withMessage('Valid email required.').normalizeEmail(),
+    body('fullName')
+      .isString()
+      .trim()
+      .notEmpty()
+      .withMessage('fullName is required.')
+      .isLength({ max: 200 }),
+    body('password')
+      .isString()
+      .isLength({ min: 8, max: 128 })
+      .withMessage('Password must be 8–128 characters.'),
+    body('role')
+      .optional()
+      .isString()
+      .custom((value) => {
+        const r = String(value || '').trim().toLowerCase();
+        if (r && r !== 'user' && r !== 'admin') {
+          throw new Error('Role must be User or Admin.');
+        }
+        return true;
+      }),
+    validate,
+  ],
+  resetPassword: [
+    body('newPassword')
+      .isString()
+      .isLength({ min: 8, max: 128 })
+      .withMessage('Password must be 8–128 characters.'),
+    validate,
+  ],
+};
+
+module.exports = { validate, authValidators, adminValidators };
