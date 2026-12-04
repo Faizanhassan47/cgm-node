@@ -1,13 +1,5 @@
 'use strict';
 
-/**
- * Launch N independent API processes on consecutive ports (no nested cluster).
- *
- *   node scripts/start-multi-api.js
- *   API_PORTS=5001,5002,5003,5004 node scripts/start-multi-api.js
- *
- * Pair with a single: npm run start:worker
- */
 const { spawn } = require('child_process');
 const path = require('path');
 

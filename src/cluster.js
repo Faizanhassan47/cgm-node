@@ -1,17 +1,4 @@
 'use strict';
-
-/**
- * Multi-process API launcher with sticky sessions + Socket.IO cluster adapter.
- *
- * Enable with:
- *   CLUSTER_WORKERS=2 PROCESS_ROLE=api node src/cluster.js
- *
- * Requirements:
- * - Sticky sessions (@socket.io/sticky) so WS upgrades stay on one worker
- * - @socket.io/cluster-adapter so room emits fan out across workers (no Redis)
- * - Notification workers MUST run separately (PROCESS_ROLE=worker)
- * - DB pool size × worker count must stay under MySQL max_connections
- */
 const cluster = require('cluster');
 const http = require('http');
 const os = require('os');
