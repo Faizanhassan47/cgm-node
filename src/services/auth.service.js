@@ -98,6 +98,61 @@ async function findUserById(id) {
   return rows[0] || null;
 }
 
+/**
+ * Soft-disabled accounts (IsActive=0) keep the same Users.Id so health data
+ * stays linked. Re-registration / Google sign-in must UPDATE, never INSERT.
+ */
+async function reactivateInactiveUser(userId, patch = {}) {
+  await ensureAuthTables();
+  const sets = [
+    'IsActive=1',
+    'EmailVerified=1',
+    'AccessToken=NULL',
+    'TokenVersion=TokenVersion+1',
+    'UpdatedAt=UTC_TIMESTAMP()',
+    'LastLoginAt=UTC_TIMESTAMP()',
+  ];
+  const params = [];
+
+  if (patch.fullName != null) {
+    sets.push('FullName=?');
+    params.push(String(patch.fullName).trim());
+  }
+  if (patch.passwordHash != null) {
+    sets.push('PasswordHash=?');
+    params.push(patch.passwordHash);
+  }
+  if (patch.authProvider != null) {
+    sets.push('AuthProvider=?');
+    params.push(patch.authProvider);
+  }
+  if (patch.googleSubjectId != null) {
+    sets.push('GoogleSubjectId=?');
+    params.push(patch.googleSubjectId);
+  }
+  if (patch.deviceId !== undefined) {
+    sets.push('LastLoginDeviceId=COALESCE(?, LastLoginDeviceId)');
+    params.push(patch.deviceId || null);
+  }
+  if (patch.deviceInfo !== undefined) {
+    sets.push('LastLoginDeviceInfo=COALESCE(?, LastLoginDeviceInfo)');
+    params.push(patch.deviceInfo || null);
+  }
+  if (patch.profilePictureUrl) {
+    sets.push('ProfilePictureUrl=COALESCE(?, ProfilePictureUrl)');
+    params.push(patch.profilePictureUrl);
+  }
+
+  params.push(userId);
+  await query(`UPDATE Users SET ${sets.join(', ')} WHERE Id=?`, params);
+  try {
+    require('../middlewares/auth').invalidateActiveUserCache(userId);
+  } catch (_) {
+    /* ignore */
+  }
+  return findUserById(userId);
+}
+
 /** True when the request comes from the Flutter mobile app. */
 function isMobileAppClient(body) {
   const info = String(body?.deviceInfo || '').toLowerCase();
@@ -169,11 +224,15 @@ async function register(body) {
 
   const existing = await findUserByEmail(email);
   if (existing) {
-    if (existing.EmailVerified || existing.AuthProvider !== 'Email') {
+    // Disabled account: allow register-again → OTP → reactivate same user id.
+    if (!existing.IsActive) {
+      // fall through to pending signup
+    } else if (existing.EmailVerified || existing.AuthProvider !== 'Email') {
       throw new HttpError(400, 'An account with this email already exists. Please log in instead.');
+    } else {
+      await query('DELETE FROM PatientProfile WHERE UserId=?', [existing.Id]);
+      await query('DELETE FROM Users WHERE Id=?', [existing.Id]);
     }
-    await query('DELETE FROM PatientProfile WHERE UserId=?', [existing.Id]);
-    await query('DELETE FROM Users WHERE Id=?', [existing.Id]);
   }
 
   await upsertPendingSignup({
@@ -190,7 +249,9 @@ async function register(body) {
     success: true,
     requiresEmailVerification: true,
     email,
-    message: 'Enter the 6-digit code we sent to your email to finish creating your account.',
+    message: existing && !existing.IsActive
+      ? 'Enter the 6-digit code we sent to reactivate your account.'
+      : 'Enter the 6-digit code we sent to your email to finish creating your account.',
   };
 }
 
@@ -210,6 +271,44 @@ async function verifyEmail(body) {
   if (pendingRows.length) {
     const pending = pendingRows[0];
     const clash = await findUserByEmail(email);
+    const pendingName = String(pending.FullName || '').trim();
+    const deviceInfo = body.deviceInfo || null;
+
+    // Soft-disabled account: reactivate in place (keep Id + health data).
+    if (clash && !clash.IsActive) {
+      const user = await reactivateInactiveUser(clash.Id, {
+        fullName: pendingName || clash.FullName,
+        passwordHash: pending.PasswordHash,
+        authProvider: 'Email',
+        deviceInfo,
+      });
+      if (pending.PhoneNumber || pending.DateOfBirth || pending.Gender) {
+        await query(
+          `UPDATE PatientProfile
+           SET PhoneNumber=COALESCE(?, PhoneNumber),
+               DateOfBirth=COALESCE(?, DateOfBirth),
+               Gender=COALESCE(?, Gender),
+               PreferredGlucoseUnit=COALESCE(?, PreferredGlucoseUnit)
+           WHERE UserId=?`,
+          [
+            pending.PhoneNumber || null,
+            pending.DateOfBirth || null,
+            pending.Gender || null,
+            pending.PreferredGlucoseUnit || null,
+            clash.Id,
+          ],
+        );
+      }
+      await query(
+        'UPDATE PendingEmailSignups SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE Id=?',
+        [pending.Id],
+      );
+      logAuthActivity(user, 'register', 'Reactivated disabled account', {
+        path: '/api/Auth/verify-email',
+      });
+      return authResponse(user, body.deviceId);
+    }
+
     if (clash) {
       if (clash.EmailVerified || clash.AuthProvider !== 'Email') {
         throw new HttpError(400, 'An account with this email already exists. Please log in instead.');
@@ -220,12 +319,11 @@ async function verifyEmail(body) {
 
     await ensureAuthTables();
     const role = resolveSignupRole(body);
-    const deviceInfo = body.deviceInfo || null;
     const result = await query(
       `INSERT INTO Users(FullName,Email,PasswordHash,AuthProvider,EmailVerified,IsActive,Role,ReferralCode,TokenVersion,LastLoginAt,LastLoginDeviceInfo,CreatedAt)
        VALUES(?,?,?,'Email',1,1,?,?,0,UTC_TIMESTAMP(),?,UTC_TIMESTAMP())`,
       [
-        String(pending.FullName || '').trim(),
+        pendingName,
         email,
         pending.PasswordHash,
         role,
@@ -340,11 +438,20 @@ async function login(body) {
   await ensureAuthTables();
   const email = String(body.email || '').trim().toLowerCase();
   const password = String(body.password || '');
-  const user = await findUserByEmail(email);
+  let user = await findUserByEmail(email);
   const ok = user && (await verifyPassword(password, user.PasswordHash));
   if (!user || !ok) throw new HttpError(401, 'Invalid email or password.');
   if (!user.IsActive) {
-    throw new HttpError(401, 'This account is disabled. Contact support to reactivate it.');
+    // Correct password on a soft-disabled account → reactivate (same Id).
+    user = await reactivateInactiveUser(user.Id, {
+      deviceId: body.deviceId || null,
+      deviceInfo: body.deviceInfo || null,
+    });
+    logAuthActivity(user, 'login', 'Reactivated and signed in', {
+      path: '/api/Auth/login',
+      details: { deviceInfo: body.deviceInfo || null },
+    });
+    return authResponse(user, body.deviceId);
   }
   if (!user.EmailVerified && user.AuthProvider === 'Email') {
     throw new HttpError(401, 'Please verify your email before signing in.', {
@@ -633,7 +740,9 @@ async function social(body) {
       if (byEmail.GoogleSubjectId && byEmail.GoogleSubjectId !== google.sub) {
         throw new HttpError(409, 'This email is linked to a different Google account.');
       }
-      if (!byEmail.GoogleSubjectId && byEmail.PasswordHash) {
+      // Active email/password account must sign in with email first.
+      // Disabled accounts may reactivate via Google (same email, keep user Id).
+      if (byEmail.IsActive && !byEmail.GoogleSubjectId && byEmail.PasswordHash) {
         throw new HttpError(
           409,
           'An email/password account already exists for this address. Sign in with email, then link Google from profile.',
@@ -643,13 +752,26 @@ async function social(body) {
     }
   }
 
-  if (user && !user.IsActive) {
-    user = null;
-  }
-
   const picture = String(body.photoUrl || body.picture || google.picture || '').trim();
   const pictureUrl =
     picture.startsWith('https://') || picture.startsWith('http://') ? picture : '';
+
+  // Soft-disabled Google / email account: turn back on instead of INSERT (duplicate email).
+  if (user && !user.IsActive) {
+    const fullName = String(body.fullName || google.name || user.FullName || email.split('@')[0]).trim();
+    user = await reactivateInactiveUser(user.Id, {
+      fullName,
+      authProvider: 'Google',
+      googleSubjectId: google.sub,
+      deviceId: body.deviceId || null,
+      deviceInfo: body.deviceInfo || null,
+      profilePictureUrl: pictureUrl || null,
+    });
+    logAuthActivity(user, 'social_login', 'Reactivated disabled account with Google', {
+      path: '/api/Auth/social',
+    });
+    return authResponse(user, body.deviceId);
+  }
 
   if (!user) {
     await ensureAuthTables();
