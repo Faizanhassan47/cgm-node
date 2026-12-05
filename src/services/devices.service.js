@@ -60,19 +60,22 @@ function normalizeBleKey(value) {
 async function findByBleOrSerial(userId, identity) {
   const key = normalizeBleKey(identity);
   if (!key) return null;
+  // Match in JS after normalizeBleKey — Hostinger columns are often
+  // utf8mb4_unicode_ci while the connection/literals are general_ci, and
+  // SQL REPLACE(...) = ? then throws "Illegal mix of collations".
   const rows = await query(
     `SELECT * FROM CGMDevices
      WHERE UserId=? AND IsActive=1
-       AND (
-         REPLACE(UPPER(COALESCE(SerialNumber, '')), ':', '') = ?
-         OR REPLACE(UPPER(COALESCE(BleDeviceName, '')), ':', '') = ?
-         OR REPLACE(UPPER(COALESCE(BleDeviceName, '')), ':', '') = REPLACE(?, ':', '')
-       )
-     ORDER BY Id DESC
-     LIMIT 1`,
-    [userId, key, key, key],
+     ORDER BY Id DESC`,
+    [userId],
   );
-  return rows[0] || null;
+  return (
+    rows.find((d) => {
+      const serial = normalizeBleKey(d.SerialNumber);
+      const ble = normalizeBleKey(d.BleDeviceName);
+      return serial === key || ble === key;
+    }) || null
+  );
 }
 
 async function register(userId, body) {
@@ -178,4 +181,12 @@ async function remove(userId, id) {
   );
 }
 
-module.exports = { list, one, register, updateStatus, remove };
+module.exports = {
+  list,
+  one,
+  register,
+  updateStatus,
+  remove,
+  normalizeBleKey,
+  findByBleOrSerial,
+};

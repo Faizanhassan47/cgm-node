@@ -70,15 +70,18 @@ async function shouldSkipWarmupForIdentity(userId, sensorId) {
   if (!key) return false;
 
   // Finished or already-active session for this hardware ⇒ reconnect.
+  // Filter in JS — SQL REPLACE + bound params mixes Hostinger collations.
   const prior = await query(
-    `SELECT id FROM sensor_sessions
+    `SELECT id, sensor_id FROM sensor_sessions
      WHERE user_id = ?
-       AND REPLACE(UPPER(COALESCE(sensor_id, '')), ':', '') = ?
-       AND status IN ('active', 'ended')
-     LIMIT 1`,
-    [userId, key],
+       AND status IN ('active', 'ended')`,
+    [userId],
   );
-  if (prior.length > 0) return true;
+  if (
+    prior.some((row) => devices.normalizeBleKey(row.sensor_id) === key)
+  ) {
+    return true;
+  }
 
   const knownDevice = await devices.findByBleOrSerial(userId, sensorId);
   if (!knownDevice?.CreatedAt) return false;
@@ -101,13 +104,13 @@ async function promoteIfDue(row, userId) {
     try {
       const key = devices.normalizeBleKey(row.sensor_id);
       const olderDone = await query(
-        `SELECT id FROM sensor_sessions
+        `SELECT id, sensor_id FROM sensor_sessions
          WHERE user_id = ?
-           AND REPLACE(UPPER(COALESCE(sensor_id, '')), ':', '') = ?
            AND status IN ('active', 'ended')
-           AND id < ?
-         LIMIT 1`,
-        [userId, key, row.id],
+           AND id < ?`,
+        [userId, row.id],
+      ).then((rows) =>
+        rows.filter((r) => devices.normalizeBleKey(r.sensor_id) === key),
       );
       const device = await devices.findByBleOrSerial(userId, row.sensor_id);
       const created = device?.CreatedAt ? new Date(device.CreatedAt) : null;

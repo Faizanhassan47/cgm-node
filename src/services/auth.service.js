@@ -18,6 +18,7 @@ const {
 const {
   sendVerificationOtp,
   sendPasswordResetOtp,
+  sendWelcomeEmail,
 } = require('../utils/mail');
 const storage = require('./storage.service');
 const { ensureAuthTables } = require('../utils/ensure-auth-tables');
@@ -253,6 +254,8 @@ async function verifyEmail(body) {
     logAuthActivity(user, 'register', 'Registered a new account', {
       path: '/api/Auth/verify-email',
     });
+    // Fire-and-forget welcome — do not block auth tokens on SMTP.
+    void sendWelcomeEmail(user.FullName || pending.FullName, email).catch(() => {});
     return authResponse(user);
   }
 
@@ -278,6 +281,7 @@ async function verifyEmail(body) {
   logAuthActivity(user, 'verify_email', 'Verified email', {
     path: '/api/Auth/verify-email',
   });
+  void sendWelcomeEmail(user.FullName, email).catch(() => {});
   return authResponse(user);
 }
 
