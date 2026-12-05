@@ -4,6 +4,8 @@ const { query } = require('../config/db');
 const { HttpError } = require('../middlewares/errors');
 const { publishNotification } = require('../websocket/glucoseHub');
 const pushService = require('./push.service');
+const { makeReferralCode } = require('../utils/crypto');
+const { sendFamilyCodeEmail } = require('../utils/mail');
 
 async function familyFor(userId) {
   const rows = await query(
@@ -99,6 +101,23 @@ async function create(userId) {
   if (await familyFor(userId)) {
     throw new HttpError(400, 'User already belongs to a family.');
   }
+
+  const users = await query(
+    'SELECT Id, FullName, Email, ReferralCode FROM Users WHERE Id=? LIMIT 1',
+    [userId],
+  );
+  const owner = users[0];
+  if (!owner) throw new HttpError(404, 'User not found.');
+
+  let referralCode = String(owner.ReferralCode || '').trim();
+  if (!referralCode) {
+    referralCode = makeReferralCode();
+    await query('UPDATE Users SET ReferralCode=? WHERE Id=?', [
+      referralCode,
+      userId,
+    ]);
+  }
+
   const result = await query(
     'INSERT INTO Families(OwnerUserId,CreatedAt,IsActive) VALUES(?,UTC_TIMESTAMP(),1)',
     [userId],
@@ -109,7 +128,22 @@ async function create(userId) {
      VALUES(?,?,'Owner',1,'Active',UTC_TIMESTAMP())`,
     [familyId, userId],
   );
-  return { familyId };
+
+  const email = String(owner.Email || '').trim().toLowerCase();
+  if (email) {
+    const sent = await sendFamilyCodeEmail(
+      owner.FullName,
+      email,
+      referralCode,
+    );
+    if (!sent) {
+      console.warn(
+        `[FAMILY] Invite-code email was not delivered to ${email}. Code=${referralCode}`,
+      );
+    }
+  }
+
+  return { familyId, referralCode };
 }
 
 async function join(userId, body) {

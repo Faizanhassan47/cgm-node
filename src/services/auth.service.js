@@ -232,6 +232,28 @@ function logOtp(kind, email, otp) {
   console.log(`[AUTH] ${kind} OTP for ${email}: ${otp}`);
 }
 
+/** Welcome after account is actually created (verify-email / Google signup). */
+async function deliverWelcomeEmail(fullName, email) {
+  const to = String(email || '').trim().toLowerCase();
+  if (!to) return false;
+  try {
+    // Await SMTP like verification OTP — fire-and-forget was dropped on Hostinger.
+    const sent = await sendWelcomeEmail(fullName, to);
+    if (!sent) {
+      console.warn(
+        `[AUTH] Welcome email was not delivered to ${to} (check SMTP_* env).`,
+      );
+    }
+    return sent;
+  } catch (err) {
+    console.error(
+      `[AUTH] Welcome email error for ${to}:`,
+      err && err.message ? err.message : err,
+    );
+    return false;
+  }
+}
+
 async function upsertPendingSignup(params) {
   const email = params.email;
   const otp = makeOtp();
@@ -350,6 +372,7 @@ async function verifyEmail(body) {
       logAuthActivity(user, 'register', 'Reactivated account', {
         path: '/api/Auth/verify-email',
       });
+      await deliverWelcomeEmail(user.FullName || pending.FullName, email);
       return authResponse(user);
     }
 
@@ -400,8 +423,7 @@ async function verifyEmail(body) {
     logAuthActivity(user, 'register', 'Registered a new account', {
       path: '/api/Auth/verify-email',
     });
-    // Fire-and-forget welcome — do not block auth tokens on SMTP.
-    void sendWelcomeEmail(user.FullName || pending.FullName, email).catch(() => {});
+    await deliverWelcomeEmail(user.FullName || pending.FullName, email);
     return authResponse(user);
   }
 
@@ -427,7 +449,7 @@ async function verifyEmail(body) {
   logAuthActivity(user, 'verify_email', 'Verified email', {
     path: '/api/Auth/verify-email',
   });
-  void sendWelcomeEmail(user.FullName, email).catch(() => {});
+  await deliverWelcomeEmail(user.FullName, email);
   return authResponse(user);
 }
 
@@ -868,6 +890,7 @@ async function social(body) {
     logAuthActivity(user, 'social_login', 'Signed up with Google', {
       path: '/api/Auth/social',
     });
+    await deliverWelcomeEmail(user.FullName || fullName, email);
   } else {
     await query(
       `UPDATE Users SET GoogleSubjectId=?, EmailVerified=1, LastLoginAt=UTC_TIMESTAMP(),

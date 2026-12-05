@@ -51,6 +51,21 @@ async function ensureAuthTables() {
       INDEX IX_EmailVerify_User (UserId)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS SensorUnpairRequests (
+      Id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      UserId BIGINT NOT NULL,
+      Email VARCHAR(255) NOT NULL,
+      Token VARCHAR(128) NOT NULL,
+      OtpCode VARCHAR(16) NOT NULL,
+      ExpiresAt DATETIME NOT NULL,
+      IsUsed TINYINT(1) NOT NULL DEFAULT 0,
+      UsedAt DATETIME NULL,
+      CreatedAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      INDEX IX_SensorUnpair_Email_Used (Email, IsUsed),
+      INDEX IX_SensorUnpair_User (UserId)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
 
   await addColumnIfMissing('Users', 'AccessToken', 'TEXT NULL');
   await addColumnIfMissing('Users', 'LastLoginAt', 'DATETIME NULL');
