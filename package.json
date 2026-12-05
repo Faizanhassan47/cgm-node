@@ -5,7 +5,7 @@
   "description": "Function-based CGM API (Express + Socket.IO + MySQL)",
   "main": "src/app.js",
   "scripts": {
-    "build": "node -e \"console.log('No build step required')\"",
+    "build": "node scripts/hostinger-build.js",
     "start": "node src/app.js",
     "start:api": "node src/api.js",
     "start:worker": "node src/worker.js",

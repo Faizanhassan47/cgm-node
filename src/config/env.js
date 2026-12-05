@@ -22,15 +22,20 @@ function parseNumber(value, fallback) {
 }
 
 /**
- * Load .env once. Does not override variables already set in the process
- * environment (so shells / CI / PERF_* flags win).
+ * Load env once. Prefers an on-disk `.env` when present; otherwise uses the
+ * process environment (Hostinger hPanel / CI injected vars). Does not override
+ * variables already set in the process environment.
  */
 function loadEnv() {
   if (loaded) return getEnv();
-  if (!fs.existsSync(ENV_PATH)) {
-    throw new Error(`Missing env file: ${ENV_PATH}`);
+  if (fs.existsSync(ENV_PATH)) {
+    dotenv.config({ path: ENV_PATH, override: false });
+  } else {
+    // Deploy platforms rarely ship `.env` in git — secrets live in the panel.
+    console.warn(
+      `[ENV] No .env file at ${ENV_PATH}; using process environment variables.`,
+    );
   }
-  dotenv.config({ path: ENV_PATH, override: false });
   loaded = true;
   return getEnv();
 }
