@@ -84,6 +84,7 @@ const glucoseRoutes = require('./routes/glucose.routes');
 const familyRoutes = require('./routes/family.routes');
 const { alertsRouter, rulesRouter } = require('./routes/alerts.routes');
 const wellnessRoutes = require('./routes/wellness.routes');
+const homeRoutes = require('./routes/home.routes');
 const notificationEndpointsRoutes = require('./routes/notification-endpoints.routes');
 
 // ======================================================
@@ -515,6 +516,16 @@ function createApp() {
     '/api/alert-rules',
     traceRoute('alerts.routes.js', '/api/alert-rules'),
     rulesRouter
+  );
+
+  // ====================================================
+  // HOME DASHBOARD (aggregated Home screen payload)
+  // ====================================================
+
+  app.use(
+    '/api/home',
+    traceRoute('home.routes.js', '/api/home'),
+    homeRoutes
   );
 
   // ====================================================
