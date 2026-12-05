@@ -192,32 +192,123 @@ async function getUser(userId) {
 
   let sensors = [];
   try {
-    const sensorRows = await query(
-      `SELECT Id, SensorIdentifier, Status, IsActive, StartedAt, ExpiresAt, ActivatedAt, CreatedAt
-       FROM Sensors WHERE UserId=? ORDER BY IsActive DESC, Id DESC LIMIT 10`,
-      [id],
-    );
+    // Include sensors owned by userId and any tied to this user's devices.
+    let sensorRows;
+    try {
+      // Sensors has no CreatedAt — selecting it emptied this list previously.
+      sensorRows = await query(
+        `SELECT
+           s.Id, s.DeviceId, s.SensorIdentifier, s.Status, s.IsActive,
+           s.StartedAt, s.ExpiresAt, s.ActivatedAt, s.EndedAt, s.LastReadingAt,
+           g.GlucoseValue AS LastGlucoseValue,
+           g.MeasurementTime AS LastGlucoseAt
+         FROM Sensors s
+         LEFT JOIN GlucoseMeasurements g
+           ON g.SensorId = s.Id
+          AND g.MeasurementTime = (
+            SELECT MAX(g2.MeasurementTime)
+            FROM GlucoseMeasurements g2
+            WHERE g2.SensorId = s.Id
+          )
+         WHERE s.UserId=?
+            OR s.DeviceId IN (SELECT Id FROM CGMDevices WHERE UserId=?)
+         ORDER BY s.IsActive DESC, s.Id DESC
+         LIMIT 50`,
+        [id, id],
+      );
+    } catch (err) {
+      console.warn(
+        '[ADMIN] getUser sensor glucose join failed, falling back:',
+        err?.message || err,
+      );
+      sensorRows = await query(
+        `SELECT Id, DeviceId, SensorIdentifier, Status, IsActive, StartedAt, ExpiresAt,
+                ActivatedAt, EndedAt, LastReadingAt
+         FROM Sensors
+         WHERE UserId=?
+            OR DeviceId IN (SELECT Id FROM CGMDevices WHERE UserId=?)
+         ORDER BY IsActive DESC, Id DESC
+         LIMIT 50`,
+        [id, id],
+      );
+    }
+
+    // Align warm-up fields with sensors.service view() (+ optional session clock).
+    let session = null;
+    try {
+      const sensorSessions = require('./sensor-sessions.service');
+      session = await sensorSessions.currentSession(id);
+    } catch {
+      session = null;
+    }
+
+    const now = Date.now();
     sensors = sensorRows.map((s) => {
-      const started = s.StartedAt || s.ActivatedAt;
+      const started = s.StartedAt || null;
+      const statusRaw = String(s.Status || '');
+      // Sensors.ActivatedAt historically stores warm-up END while Status=Warmup.
+      const warmupEndsAtRaw =
+        (s.IsActive &&
+          (session?.warmupEndsAt ||
+            (statusRaw === 'Warmup' || statusRaw === 'warming_up'
+              ? s.ActivatedAt
+              : null))) ||
+        (statusRaw === 'Warmup' || statusRaw === 'warming_up'
+          ? s.ActivatedAt
+          : null);
+      const ends = warmupEndsAtRaw ? new Date(warmupEndsAtRaw) : null;
+      const endsMs = ends && !Number.isNaN(ends.getTime()) ? ends.getTime() : null;
+      const inWarmup = !!(endsMs && endsMs > now && s.IsActive);
+      const remainingSeconds = inWarmup
+        ? Math.max(0, Math.floor((endsMs - now) / 1000))
+        : 0;
+
       let dayLabel = null;
-      if (started) {
-        const startMs = new Date(started).getTime();
+      const clockStart = started || (inWarmup ? null : s.ActivatedAt);
+      if (clockStart && !inWarmup) {
+        const startMs = new Date(clockStart).getTime();
         if (!Number.isNaN(startMs)) {
           const day = Math.max(
             1,
-            Math.floor((Date.now() - startMs) / (24 * 60 * 60 * 1000)) + 1,
+            Math.floor((now - startMs) / (24 * 60 * 60 * 1000)) + 1,
           );
           dayLabel = `Day ${Math.min(day, 14)} of 14`;
         }
+      } else if (inWarmup) {
+        const mins = Math.ceil(remainingSeconds / 60);
+        dayLabel =
+          mins >= 60
+            ? `Warm-up · ${Math.floor(mins / 60)}h ${mins % 60}m left`
+            : `Warm-up · ${mins}m left`;
       }
+
+      const lastGlucoseAt = s.LastGlucoseAt || s.LastReadingAt || null;
+      const lastGlucoseMs = lastGlucoseAt
+        ? new Date(lastGlucoseAt).getTime()
+        : NaN;
+      const readingFresh =
+        Number.isFinite(lastGlucoseMs) && now - lastGlucoseMs < 10 * 60 * 1000;
+
       return {
         id: s.Id,
+        deviceId: s.DeviceId || null,
         sensorIdentifier: s.SensorIdentifier || null,
-        status: s.Status || null,
+        status: inWarmup ? 'Warmup' : statusRaw || null,
         isActive: Boolean(s.IsActive),
         startedAt: started || null,
+        activatedAt: started || s.ActivatedAt || null,
         expiresAt: s.ExpiresAt || null,
-        createdAt: s.CreatedAt || null,
+        endedAt: s.EndedAt || null,
+        lastReadingAt: lastGlucoseAt,
+        lastGlucoseValue:
+          s.LastGlucoseValue == null
+            ? null
+            : Math.round(Number(s.LastGlucoseValue)),
+        readingFresh,
+        inWarmup,
+        warmupEndsAt:
+          endsMs != null ? new Date(endsMs).toISOString() : null,
+        remainingSeconds,
         sessionLabel: dayLabel,
       };
     });
