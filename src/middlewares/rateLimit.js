@@ -30,10 +30,33 @@ function createLimiter({ max, windowMs: customWindow, message, event }) {
   });
 }
 
-const globalLimiter = createLimiter({
-  max: env.rateLimitMax,
-  message: 'Too many API requests. Please try again later.',
-  event: 'rate_limit_global',
+/**
+ * App-wide budget. Auth routes use [authLimiter] / [loginBurstLimiter]
+ * instead — do not block Google/login when Home traffic exhausted this IP.
+ */
+const globalLimiter = rateLimit({
+  windowMs: env.rateLimitWindowMs,
+  limit: env.rateLimitMax,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  skip: (req) => {
+    if (req.method === 'OPTIONS') return true;
+    const p = String(req.path || '').toLowerCase();
+    const url = String(req.originalUrl || '').toLowerCase();
+    if (p.startsWith('/health') || url.startsWith('/health')) return true;
+    if (p.startsWith('/api/auth') || url.startsWith('/api/auth')) return true;
+    return false;
+  },
+  handler(req, res) {
+    audit('rate_limit_global', {
+      ip: clientIp(req),
+      path: req.path,
+      method: req.method,
+    });
+    res.status(429).json({
+      message: 'Too many API requests. Please try again later.',
+    });
+  },
 });
 
 /**
