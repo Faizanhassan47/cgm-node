@@ -18,7 +18,9 @@ const ALLOW_HEADER = 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD';
 const securityHeaders = helmet({
   contentSecurityPolicy: false,
   crossOriginEmbedderPolicy: false,
-  crossOriginResourcePolicy: { policy: 'same-site' },
+  // Admin / patient web portals call this API from other origins.
+  // `same-site` makes the browser report a CORS failure on credentialed fetch.
+  crossOriginResourcePolicy: { policy: 'cross-origin' },
   crossOriginOpenerPolicy: { policy: 'same-origin' },
   referrerPolicy: { policy: 'no-referrer' },
   frameguard: { action: 'deny' },
