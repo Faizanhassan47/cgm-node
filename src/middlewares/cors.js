@@ -8,6 +8,8 @@ const DEFAULT_PORTAL_ORIGINS = [
   'http://127.0.0.1:5173',
   'http://localhost:4173',
   'http://127.0.0.1:4173',
+  'https://circle-dashboard.gms-world.com',
+  'https://www.circle-dashboard.gms-world.com',
   'https://cgm.gms-world.co',
   'https://www.cgm.gms-world.co',
   'https://aima.gms-world.com',
