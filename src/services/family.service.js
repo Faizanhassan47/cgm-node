@@ -306,6 +306,235 @@ async function memberReport(userId, targetUserId) {
   return report(Number(targetUserId));
 }
 
+/**
+ * Admin: all family circles with member profiles, active sensor, status, live reading.
+ */
+async function listFamilyData({ q = '', page = 1, pageSize = 20 } = {}) {
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeSize = Math.min(50, Math.max(1, Number(pageSize) || 20));
+  const offset = (safePage - 1) * safeSize;
+  const term = String(q || '').trim();
+  const like = `%${term}%`;
+  const where = term
+    ? `WHERE f.IsActive=1 AND (
+         u.FullName LIKE ? OR u.Email LIKE ? OR CAST(f.Id AS CHAR) LIKE ?
+       )`
+    : 'WHERE f.IsActive=1';
+  const params = term ? [like, like, like] : [];
+
+  const countRows = await query(
+    `SELECT COUNT(*) AS total
+     FROM Families f
+     LEFT JOIN Users u ON u.Id = f.OwnerUserId
+     ${where}`,
+    params,
+  );
+  const total = Number(countRows[0]?.total || 0);
+
+  const families = await query(
+    `SELECT
+       f.Id AS id,
+       f.OwnerUserId AS ownerUserId,
+       f.LowGlucoseThreshold AS lowThreshold,
+       f.HighGlucoseThreshold AS highThreshold,
+       f.CreatedAt AS createdAt,
+       u.FullName AS ownerName,
+       u.Email AS ownerEmail,
+       u.ReferralCode AS referralCode
+     FROM Families f
+     LEFT JOIN Users u ON u.Id = f.OwnerUserId
+     ${where}
+     ORDER BY f.Id DESC
+     LIMIT ? OFFSET ?`,
+    [...params, safeSize, offset],
+  );
+
+  if (!families.length) {
+    return {
+      items: [],
+      page: safePage,
+      pageSize: safeSize,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / safeSize) || 1),
+    };
+  }
+
+  const familyIds = families.map((f) => f.id);
+  const placeholders = familyIds.map(() => '?').join(',');
+
+  const memberRows = await query(
+    `SELECT
+       m.Id AS membershipId,
+       m.FamilyId AS familyId,
+       m.UserId AS userId,
+       m.Role AS role,
+       m.ReceiveAlerts AS receiveAlerts,
+       m.Status AS status,
+       m.JoinedAt AS joinedAt,
+       u.FullName AS fullName,
+       u.Email AS email,
+       u.IsActive AS userIsActive,
+       u.ProfilePictureUrl AS profilePictureUrl,
+       p.PreferredGlucoseUnit AS preferredGlucoseUnit,
+       p.PhoneNumber AS phoneNumber
+     FROM FamilyMembers m
+     LEFT JOIN Users u ON u.Id = m.UserId
+     LEFT JOIN PatientProfile p ON p.UserId = m.UserId
+     WHERE m.FamilyId IN (${placeholders}) AND m.Status='Active'
+     ORDER BY m.FamilyId ASC,
+              CASE WHEN m.Role='Owner' THEN 0 ELSE 1 END ASC,
+              m.Id ASC`,
+    familyIds,
+  );
+
+  const userIds = [
+    ...new Set(memberRows.map((m) => Number(m.userId)).filter(Boolean)),
+  ];
+
+  const sensorByUser = new Map();
+  const readingByUser = new Map();
+
+  if (userIds.length) {
+    const uPlace = userIds.map(() => '?').join(',');
+    let sensorRows = [];
+    try {
+      sensorRows = await query(
+        `SELECT s.*
+         FROM Sensors s
+         INNER JOIN (
+           SELECT UserId, MAX(Id) AS maxId
+           FROM Sensors
+           WHERE UserId IN (${uPlace}) AND IsActive=1
+           GROUP BY UserId
+         ) latest ON latest.maxId = s.Id`,
+        userIds,
+      );
+    } catch {
+      sensorRows = await query(
+        `SELECT * FROM Sensors
+         WHERE UserId IN (${uPlace}) AND IsActive=1
+         ORDER BY Id DESC`,
+        userIds,
+      );
+    }
+    for (const s of sensorRows) {
+      const uid = Number(s.UserId);
+      if (!sensorByUser.has(uid)) sensorByUser.set(uid, s);
+    }
+
+    let readingRows = [];
+    try {
+      readingRows = await query(
+        `SELECT g.UserId AS userId, g.GlucoseValue AS glucoseValue,
+                g.MeasurementTime AS measurementTime, g.SensorId AS sensorId
+         FROM GlucoseMeasurements g
+         INNER JOIN (
+           SELECT UserId, MAX(MeasurementTime) AS maxTime
+           FROM GlucoseMeasurements
+           WHERE UserId IN (${uPlace}) AND GlucoseValue IS NOT NULL
+           GROUP BY UserId
+         ) latest
+           ON latest.UserId = g.UserId AND latest.maxTime = g.MeasurementTime
+         WHERE g.GlucoseValue IS NOT NULL`,
+        userIds,
+      );
+    } catch {
+      readingRows = [];
+    }
+    for (const r of readingRows) {
+      readingByUser.set(Number(r.userId), r);
+    }
+  }
+
+  const now = Date.now();
+  const membersByFamily = new Map();
+  for (const m of memberRows) {
+    const uid = Number(m.userId);
+    const sensor = sensorByUser.get(uid) || null;
+    const reading = readingByUser.get(uid) || null;
+    const lastAt = reading?.measurementTime || sensor?.LastReadingAt || null;
+    const lastMs = lastAt ? new Date(lastAt).getTime() : NaN;
+    const readingFresh =
+      Number.isFinite(lastMs) && now - lastMs < 10 * 60 * 1000;
+
+    let sessionLabel = null;
+    const started = sensor?.StartedAt || sensor?.ActivatedAt || null;
+    if (started) {
+      const startMs = new Date(started).getTime();
+      if (!Number.isNaN(startMs)) {
+        const day = Math.max(
+          1,
+          Math.floor((now - startMs) / (24 * 60 * 60 * 1000)) + 1,
+        );
+        sessionLabel = `Day ${Math.min(day, 14)} of 14`;
+      }
+    }
+
+    const statusRaw = String(sensor?.Status || '');
+    const row = {
+      membershipId: m.membershipId,
+      userId: uid,
+      fullName: m.fullName || null,
+      email: m.email || null,
+      role: m.role || 'Member',
+      receiveAlerts: Boolean(m.receiveAlerts),
+      status: m.status || 'Active',
+      joinedAt: m.joinedAt || null,
+      userIsActive: Boolean(m.userIsActive),
+      profilePictureUrl: m.profilePictureUrl || null,
+      phoneNumber: m.phoneNumber || null,
+      preferredGlucoseUnit: m.preferredGlucoseUnit || 'mg/dL',
+      sensor: sensor
+        ? {
+            id: sensor.Id,
+            sensorIdentifier: sensor.SensorIdentifier || null,
+            status: statusRaw || null,
+            isActive: Boolean(sensor.IsActive),
+            startedAt: sensor.StartedAt || null,
+            expiresAt: sensor.ExpiresAt || null,
+            sessionLabel,
+          }
+        : null,
+      liveReading: {
+        glucoseValue:
+          reading?.glucoseValue == null
+            ? null
+            : Math.round(Number(reading.glucoseValue)),
+        measuredAt: lastAt,
+        readingFresh,
+      },
+    };
+
+    const list = membersByFamily.get(Number(m.familyId)) || [];
+    list.push(row);
+    membersByFamily.set(Number(m.familyId), list);
+  }
+
+  const items = families.map((f) => {
+    const membersList = membersByFamily.get(Number(f.id)) || [];
+    return {
+      id: f.id,
+      ownerUserId: f.ownerUserId,
+      ownerName: f.ownerName || null,
+      ownerEmail: f.ownerEmail || null,
+      referralCode: f.referralCode || null,
+      lowThreshold: f.lowThreshold ?? null,
+      highThreshold: f.highThreshold ?? null,
+      createdAt: f.createdAt || null,
+      memberCount: membersList.length,
+      members: membersList,
+    };
+  });
+
+  return {
+    items,
+    page: safePage,
+    pageSize: safeSize,
+    total,
+    totalPages: Math.max(1, Math.ceil(total / safeSize) || 1),
+  };
+}
+
 module.exports = {
   getFamily,
   members,
@@ -320,4 +549,5 @@ module.exports = {
   notify,
   report,
   memberReport,
+  listFamilyData,
 };

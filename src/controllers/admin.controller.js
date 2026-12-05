@@ -1,6 +1,7 @@
 'use strict';
 
 const adminService = require('../services/admin.service');
+const familyService = require('../services/family.service');
 
 async function stats(_req, res) {
   res.json(await adminService.stats());
@@ -74,6 +75,16 @@ async function listActivityLogs(req, res) {
   );
 }
 
+async function listFamilyData(req, res) {
+  res.json(
+    await familyService.listFamilyData({
+      q: req.query.q,
+      page: req.query.page,
+      pageSize: req.query.pageSize,
+    }),
+  );
+}
+
 module.exports = {
   stats,
   listUsers,
@@ -84,4 +95,5 @@ module.exports = {
   listDevices,
   listRecentGlucose,
   listActivityLogs,
+  listFamilyData,
 };
