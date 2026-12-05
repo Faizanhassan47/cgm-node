@@ -7,9 +7,9 @@ const {
   readRefreshToken,
 } = require('../utils/auth-cookies');
 
-function sendAuth(res, payload) {
+function sendAuth(req, res, payload) {
   if (payload?.refreshToken) {
-    setRefreshCookie(res, payload.refreshToken);
+    setRefreshCookie(res, payload.refreshToken, req);
   }
   res.json(payload);
 }
@@ -19,16 +19,17 @@ async function register(req, res) {
 }
 
 async function login(req, res) {
-  sendAuth(res, await authService.login(req.body || {}));
+  sendAuth(req, res, await authService.login(req.body || {}));
 }
 
 async function social(req, res) {
-  sendAuth(res, await authService.social(req.body || {}));
+  sendAuth(req, res, await authService.social(req.body || {}));
 }
 
 async function refreshToken(req, res) {
   const refreshTokenValue = readRefreshToken(req);
   sendAuth(
+    req,
     res,
     await authService.refresh({
       ...(req.body || {}),
@@ -37,12 +38,17 @@ async function refreshToken(req, res) {
   );
 }
 
+/** Current user — requires Bearer access token to match Users.AccessToken. */
+async function me(req, res) {
+  res.json(await authService.me(req.user.sub, req.accessTokenRaw));
+}
+
 async function resendVerification(req, res) {
   res.json(await authService.resendVerification(req.body || {}));
 }
 
 async function verifyEmail(req, res) {
-  sendAuth(res, await authService.verifyEmail(req.body || {}));
+  sendAuth(req, res, await authService.verifyEmail(req.body || {}));
 }
 
 async function forgotPassword(req, res) {
@@ -58,16 +64,20 @@ async function resetPassword(req, res) {
 }
 
 async function logout(req, res) {
-  clearRefreshCookie(res);
+  clearRefreshCookie(res, req);
   res.json(await authService.logoutAll(req.user.sub));
 }
 
 async function changePassword(req, res) {
-  sendAuth(res, await authService.changePassword(req.user.sub, req.body || {}));
+  sendAuth(
+    req,
+    res,
+    await authService.changePassword(req.user.sub, req.body || {}),
+  );
 }
 
 async function deleteAccount(req, res) {
-  clearRefreshCookie(res);
+  clearRefreshCookie(res, req);
   res.json(await authService.deleteAccount(req.user.sub));
 }
 
@@ -76,6 +86,7 @@ module.exports = {
   login,
   social,
   refreshToken,
+  me,
   resendVerification,
   verifyEmail,
   forgotPassword,

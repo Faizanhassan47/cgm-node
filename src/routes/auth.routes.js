@@ -22,6 +22,7 @@ router.post(
   ...authValidators.refreshToken,
   asyncHandler(ctrl.refreshToken),
 );
+router.get('/me', requireAuth, requireActiveUser, asyncHandler(ctrl.me));
 router.post('/resend-verification', asyncHandler(ctrl.resendVerification));
 router.post(
   '/verify-email',

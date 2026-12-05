@@ -379,6 +379,34 @@ async function refresh(body) {
   }
 }
 
+/**
+ * Current user ("me"). Bearer token must match Users.AccessToken in DB
+ * (same contract the Flutter client expects after login / refresh).
+ */
+async function me(userId, accessTokenRaw) {
+  await ensureAuthTables();
+  const token = String(accessTokenRaw || '').trim();
+  if (!token) {
+    throw new HttpError(401, 'Access token missing.');
+  }
+  const rows = await query(
+    'SELECT Id, AccessToken, IsActive FROM Users WHERE Id=? LIMIT 1',
+    [userId],
+  );
+  const row = rows[0];
+  if (!row || !row.IsActive) {
+    throw new HttpError(401, 'Account is inactive.');
+  }
+  if (!row.AccessToken || String(row.AccessToken) !== token) {
+    throw new HttpError(
+      401,
+      'Access token is not registered. Please refresh.',
+    );
+  }
+  const profileService = require('./profile.service');
+  return profileService.getProfile(userId);
+}
+
 async function logoutAll(userId) {
   await ensureAuthTables();
   await query(
@@ -700,6 +728,7 @@ module.exports = {
   resendVerification,
   login,
   refresh,
+  me,
   logoutAll,
   changePassword,
   forgot,
