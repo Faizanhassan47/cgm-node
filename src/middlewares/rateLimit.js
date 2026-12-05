@@ -36,10 +36,41 @@ const globalLimiter = createLimiter({
   event: 'rate_limit_global',
 });
 
-const authLimiter = createLimiter({
-  max: env.authRateLimitMax,
-  message: 'Too many authentication attempts. Please try again later.',
-  event: 'rate_limit_auth',
+/**
+ * Shared by Flutter + web portal on the same /api/Auth mount.
+ * Do NOT count token refresh / session check — those fire often on app
+ * reopen and would lock out login. Brute-force protection stays on login
+ * via [loginBurstLimiter] + this limiter for password/auth write routes.
+ */
+const authLimiter = rateLimit({
+  windowMs: env.rateLimitWindowMs,
+  limit: env.authRateLimitMax,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  skip: (req) => {
+    if (req.method === 'OPTIONS') return true;
+    const p = String(req.path || '').toLowerCase();
+    // Mounted at /api/Auth so path is often /login, /refresh-token, /me…
+    if (
+      p === '/refresh-token' ||
+      p.endsWith('/refresh-token') ||
+      p === '/me' ||
+      p.endsWith('/me')
+    ) {
+      return true;
+    }
+    return false;
+  },
+  handler(req, res) {
+    audit('rate_limit_auth', {
+      ip: clientIp(req),
+      path: req.path,
+      method: req.method,
+    });
+    res.status(429).json({
+      message: 'Too many authentication attempts. Please try again later.',
+    });
+  },
 });
 
 const loginBurstLimiter = createLimiter({
