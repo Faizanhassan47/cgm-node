@@ -60,7 +60,12 @@ const authValidators = {
     validate,
   ],
   changePassword: [
-    body('currentPassword').isString().notEmpty(),
+    // Optional: Google / first-time password set omits currentPassword.
+    // auth.service still requires it when Users.PasswordHash is already set.
+    body('currentPassword')
+      .optional({ values: 'falsy' })
+      .isString()
+      .withMessage('Current password must be a string.'),
     body('newPassword')
       .isString()
       .isLength({ min: 8, max: 128 })
