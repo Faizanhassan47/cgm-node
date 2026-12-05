@@ -55,6 +55,7 @@ async function listRecentGlucose(req, res) {
       page: req.query.page,
       pageSize: req.query.pageSize,
       userId: req.query.userId,
+      q: req.query.q,
       date: req.query.date,
       dateFrom: req.query.dateFrom,
       dateTo: req.query.dateTo,

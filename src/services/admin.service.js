@@ -625,6 +625,7 @@ async function listRecentGlucose({
   page = 1,
   pageSize = 25,
   userId,
+  q = '',
   date,
   dateFrom,
   dateTo,
@@ -635,11 +636,30 @@ async function listRecentGlucose({
 
   const where = [];
   const params = [];
+  let joinSensors = false;
 
-  const uid = Number(userId);
-  if (Number.isFinite(uid) && uid > 0) {
-    where.push('g.UserId = ?');
-    params.push(uid);
+  const term = String(q || '').trim();
+  if (term) {
+    joinSensors = true;
+    const like = `%${term}%`;
+    const numeric = Number(term);
+    if (Number.isFinite(numeric) && numeric > 0 && String(Math.trunc(numeric)) === term) {
+      where.push(
+        `(g.UserId = ? OR g.SensorId = ? OR u.FullName LIKE ? OR u.Email LIKE ? OR CAST(g.SensorId AS CHAR) LIKE ? OR s.SensorIdentifier LIKE ?)`,
+      );
+      params.push(numeric, numeric, like, like, like, like);
+    } else {
+      where.push(
+        `(CAST(g.UserId AS CHAR) LIKE ? OR u.FullName LIKE ? OR u.Email LIKE ? OR CAST(g.SensorId AS CHAR) LIKE ? OR s.SensorIdentifier LIKE ?)`,
+      );
+      params.push(like, like, like, like, like);
+    }
+  } else {
+    const uid = Number(userId);
+    if (Number.isFinite(uid) && uid > 0) {
+      where.push('g.UserId = ?');
+      params.push(uid);
+    }
   }
 
   // Single calendar day filter (YYYY-MM-DD) → [day 00:00, next day 00:00)
@@ -661,6 +681,9 @@ async function listRecentGlucose({
   }
 
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const sensorJoin = joinSensors
+    ? 'LEFT JOIN Sensors s ON s.Id = g.SensorId'
+    : '';
 
   // GlucoseMeasurements typically keys on (SensorId, MeasurementTime) — no Id column.
   try {
@@ -669,6 +692,8 @@ async function listRecentGlucose({
       const countRows = await query(
         `SELECT COUNT(*) AS total
          FROM GlucoseMeasurements g
+         LEFT JOIN Users u ON u.Id = g.UserId
+         ${sensorJoin}
          ${whereSql}`,
         params,
       );
@@ -684,12 +709,14 @@ async function listRecentGlucose({
          u.FullName AS userName,
          u.Email AS userEmail,
          g.SensorId AS sensorId,
+         ${joinSensors ? 's.SensorIdentifier AS sensorIdentifier,' : ''}
          g.GlucoseValue AS glucoseValue,
          g.MeasurementTime AS measurementTime,
          g.ReceivedAt AS receivedAt,
          g.Source AS source
        FROM GlucoseMeasurements g
        LEFT JOIN Users u ON u.Id = g.UserId
+       ${sensorJoin}
        ${whereSql}
        ORDER BY g.MeasurementTime DESC
        LIMIT ? OFFSET ?`,
@@ -710,6 +737,7 @@ async function listRecentGlucose({
         userName: r.userName || null,
         userEmail: r.userEmail || null,
         sensorId: r.sensorId,
+        sensorIdentifier: r.sensorIdentifier || null,
         glucoseValue:
           r.glucoseValue == null ? null : Math.round(Number(r.glucoseValue)),
         measurementTime: r.measurementTime,
@@ -721,7 +749,7 @@ async function listRecentGlucose({
       total,
       totalPages: Math.max(1, Math.ceil(total / safeSize) || 1),
       filters: {
-        userId: Number.isFinite(uid) && uid > 0 ? uid : null,
+        q: term || null,
         date: /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : null,
       },
     };
