@@ -590,7 +590,7 @@ async function deleteAccount(userId) {
   return {
     success: true,
     message:
-      'Account disabled successfully. Register again with this email and complete your details to reactivate it.',
+      'Your account has been deleted. You can register again with this email if needed.',
   };
 }
 
