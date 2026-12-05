@@ -50,7 +50,7 @@
     "helmet": "^8.3.0",
     "hpp": "^0.2.3",
     "jsonwebtoken": "^9.0.2",
-    "multer": "^1.4.5-lts.2",
+    "multer": "^2.3.0",
     "mysql2": "^3.12.0",
     "nodemailer": "^10.6.3",
     "pino": "^10.4.0",
@@ -60,5 +60,10 @@
   "devDependencies": {
     "autocannon": "^9.0.0",
     "nodemon": "^3.1.14"
+  },
+  "overrides": {
+    "multer": "^2.3.0",
+    "uuid": "^11.1.1",
+    "minimatch": "^11.0.8"
   }
 }
