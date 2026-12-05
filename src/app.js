@@ -620,108 +620,160 @@ async function startApiServer() {
 // APPLICATION STARTUP
 // ======================================================
 
+/**
+ * Hostinger Node hosting requires server.listen() within ~3 seconds.
+ * Do NOT gate startup behind `require.main === module` (unsupported there).
+ * Do NOT await slow DB/schema work before listen().
+ */
+let startPromise = null;
+let shutdownRegistered = false;
+
 async function main() {
-  await pingWithRetry();
+  if (startPromise) return startPromise;
+  startPromise = runMain();
+  return startPromise;
+}
 
-  console.log(
-    `[DB] Connected to ${dbConfig.host}/${dbConfig.database}`
-  );
+async function runMain() {
+  const t0 = Date.now();
+  const ms = () => Date.now() - t0;
 
-  if (shouldRunApi(env.processRole)) {
-    try {
-      const {
-        ensureAuthTables,
-      } = require('./utils/ensure-auth-tables');
-      const {
-        ensureSensorSessionColumns,
-      } = require('./utils/ensure-sensor-session-columns');
-
-      await ensureAuthTables();
-      await ensureSensorSessionColumns();
-      await ensureActivityLogsTable();
-    } catch (_) {
-      // Non-fatal.
-    }
-  }
+  console.log('[boot] starting', {
+    pid: process.pid,
+    role: env.processRole,
+    nodeEnv: env.nodeEnv,
+    port: env.apiPort,
+    host: env.apiHost,
+    requireMain: require.main === module,
+    entry: require.main?.filename || null,
+  });
 
   let server = null;
 
-  if (shouldRunApi(env.processRole)) {
-    server = await startApiServer();
-  }
-
-  if (shouldRunWorkers(env.processRole)) {
-    startNotificationWorkers();
-  } else {
-    console.log(
-      '[API] notification workers disabled (PROCESS_ROLE=api)'
-    );
-  }
-
-  // ====================================================
-  // GRACEFUL SHUTDOWN
-  // ====================================================
-
-  const shutdown = async (signal) => {
-    console.log(
-      `[proc] ${signal} shutting down…`
-    );
-
-    if (shouldRunWorkers(env.processRole)) {
-      stopNotificationWorkers();
-    }
-
-    if (server) {
-      await new Promise((resolve) =>
-        server.close(resolve)
+  try {
+    // 1) Bind HTTP immediately so /health answers and Hostinger is happy.
+    if (shouldRunApi(env.processRole)) {
+      console.log(`[boot +${ms()}ms] calling listen()…`);
+      try {
+        server = await startApiServer();
+        console.log(`[boot +${ms()}ms] listen() OK`);
+      } catch (err) {
+        console.error(
+          `[boot +${ms()}ms] listen() FAILED:`,
+          err && (err.code || err.message || err),
+        );
+        if (err && err.stack) console.error(err.stack);
+        throw err;
+      }
+    } else {
+      console.log(
+        `[boot +${ms()}ms] skipping HTTP listen (PROCESS_ROLE=${env.processRole})`,
       );
     }
 
+    // 2) Database after listen — Hostinger DB RTT can exceed the 3s listen window.
+    console.log(`[boot +${ms()}ms] database ping…`, {
+      host: dbConfig.host,
+      database: dbConfig.database,
+      user: dbConfig.user,
+      port: dbConfig.port,
+    });
     try {
-      await closePool();
-    } catch (_) {
-      /* ignore */
+      await pingWithRetry();
+      console.log(
+        `[boot +${ms()}ms] DB Connected to ${dbConfig.host}/${dbConfig.database}`,
+      );
+    } catch (err) {
+      // Keep serving /health/live so the process stays up; /health/ready will fail.
+      console.error(
+        `[boot +${ms()}ms] DB ping FAILED (API still listening):`,
+        err && (err.code || err.message || err),
+      );
+      if (err && err.stack) console.error(err.stack);
+      console.error(
+        '[boot] Check Hostinger panel env: DB_CONNECTION_STRING / DB_HOST / DB_USER / DB_PASSWORD / DB_NAME',
+      );
     }
 
-    process.exit(0);
-  };
+    // 3) Non-fatal schema ensures
+    if (shouldRunApi(env.processRole)) {
+      try {
+        const { ensureAuthTables } = require('./utils/ensure-auth-tables');
+        const {
+          ensureSensorSessionColumns,
+        } = require('./utils/ensure-sensor-session-columns');
 
-  process.on(
-    'SIGTERM',
-    () => void shutdown('SIGTERM')
-  );
+        await ensureAuthTables();
+        await ensureSensorSessionColumns();
+        await ensureActivityLogsTable();
+        console.log(`[boot +${ms()}ms] schema ensures done`);
+      } catch (err) {
+        console.warn(
+          `[boot +${ms()}ms] schema ensure non-fatal:`,
+          err && (err.message || err),
+        );
+      }
+    }
 
-  process.on(
-    'SIGINT',
-    () => void shutdown('SIGINT')
-  );
+    if (shouldRunWorkers(env.processRole)) {
+      startNotificationWorkers();
+      console.log(`[boot +${ms()}ms] notification workers started`);
+    } else {
+      console.log(
+        `[boot +${ms()}ms] notification workers disabled (PROCESS_ROLE=api)`,
+      );
+    }
 
-  if (
-    !shouldRunApi(env.processRole) &&
-    shouldRunWorkers(env.processRole)
-  ) {
-    console.log(
-      `[worker] running (pid=${process.pid})`
-    );
-  }
+    if (!shutdownRegistered) {
+      shutdownRegistered = true;
+      const shutdown = async (signal) => {
+        console.log(`[proc] ${signal} shutting down…`);
+        if (shouldRunWorkers(env.processRole)) {
+          stopNotificationWorkers();
+        }
+        if (server) {
+          await new Promise((resolve) => server.close(resolve));
+        }
+        try {
+          await closePool();
+        } catch (_) {
+          /* ignore */
+        }
+        process.exit(0);
+      };
+      process.on('SIGTERM', () => void shutdown('SIGTERM'));
+      process.on('SIGINT', () => void shutdown('SIGINT'));
+    }
 
-  return server;
-}
+    if (
+      !shouldRunApi(env.processRole) &&
+      shouldRunWorkers(env.processRole)
+    ) {
+      console.log(`[worker] running (pid=${process.pid})`);
+    }
 
-// ======================================================
-// ENTRY POINT
-// ======================================================
-
-if (require.main === module) {
-  main().catch((err) => {
+    console.log(`[boot +${ms()}ms] startup complete`);
+    return server;
+  } catch (err) {
     console.error(
-      'Failed to start:',
-      err.message || err
+      `[boot +${ms()}ms] FATAL startup error:`,
+      err && (err.stack || err.message || err),
     );
-
-    process.exit(1);
-  });
+    throw err;
+  }
 }
+
+// ======================================================
+// ENTRY POINT (Hostinger-compatible — no require.main guard)
+// ======================================================
+
+main().catch((err) => {
+  console.error(
+    '[boot] Failed to start:',
+    err && (err.stack || err.message || err),
+  );
+  process.exit(1);
+});
 
 // ======================================================
 // EXPORTS
