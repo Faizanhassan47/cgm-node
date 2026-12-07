@@ -300,12 +300,12 @@ async function requestUnpairOtp(userId) {
 }
 
 /**
- * Permanent early removal after client multi-step confirmation + email OTP.
+ * Permanent early removal after client multi-step confirmation
+ * (acknowledgements + typed UNPAIR). No email OTP.
  * Does NOT run for Bluetooth OFF, logout, or temporary disconnect.
  */
 async function permanentlyUnpair(userId, body = {}) {
   await ensureSensorSessionColumns();
-  await ensureAuthTables();
 
   const phrase = String(body.confirmPhrase || body.confirmation || '')
     .trim()
@@ -328,27 +328,6 @@ async function permanentlyUnpair(userId, body = {}) {
       'All permanent-removal acknowledgements are required.',
     );
   }
-
-  const otp = String(body.code || body.otp || body.otpCode || '').trim();
-  if (!/^\d{6}$/.test(otp)) {
-    throw new HttpError(
-      400,
-      'Enter the 6-digit verification code sent to your email.',
-    );
-  }
-  const otpRows = await query(
-    `SELECT Id FROM SensorUnpairRequests
-     WHERE UserId=? AND OtpCode=? AND IsUsed=0 AND ExpiresAt>UTC_TIMESTAMP()
-     ORDER BY CreatedAt DESC LIMIT 1`,
-    [userId, otp],
-  );
-  if (!otpRows.length) {
-    throw new HttpError(400, 'Invalid or expired verification code.');
-  }
-  await query(
-    'UPDATE SensorUnpairRequests SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE Id=?',
-    [otpRows[0].Id],
-  );
 
   const row = await fetchCurrent(userId);
   if (!row) throw new HttpError(404, 'No active sensor session found.');
