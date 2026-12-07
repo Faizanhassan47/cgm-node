@@ -236,7 +236,10 @@ async function resolveSensor(sensorId, userId, { requireExplicit = false } = {})
     Id,
     UserId,
     DeviceId,
+    SensorIdentifier,
+    Status,
     StartedAt,
+    ActivatedAt,
     ExpiresAt,
     LastReadingAt
   `;
@@ -276,6 +279,62 @@ async function resolveSensor(sensorId, userId, { requireExplicit = false } = {})
   }
 
   return active[0];
+}
+
+/**
+ * First-wear 2h calibration: no glucose rows until warmup_ends_at.
+ * Returns Date or null.
+ */
+async function resolveWarmupEndsAt(userId, sensor) {
+  const status = String(sensor.Status || '').toLowerCase();
+  // Sensors.Status=Warmup stores ActivatedAt as the warmup end clock.
+  if (status === 'warmup' && sensor.ActivatedAt) {
+    const ends = new Date(sensor.ActivatedAt);
+    if (!Number.isNaN(ends.getTime())) return ends;
+  }
+
+  const serial = String(sensor.SensorIdentifier || '').trim();
+  if (!serial) return null;
+  const key = serial.replace(/[^a-fA-F0-9]/g, '').toUpperCase();
+  if (!key) return null;
+
+  try {
+    // Filter in JS — SQL REPLACE + bound params can mix Hostinger collations.
+    const rows = await query(
+      `SELECT sensor_id, warmup_ends_at, status
+       FROM sensor_sessions
+       WHERE user_id = ?
+       ORDER BY id DESC
+       LIMIT 40`,
+      [userId],
+    );
+    const match = rows.find(
+      (row) =>
+        String(row.sensor_id || '')
+          .replace(/[^a-fA-F0-9]/g, '')
+          .toUpperCase() === key,
+    );
+    if (!match?.warmup_ends_at) return null;
+    const ends = new Date(match.warmup_ends_at);
+    return Number.isNaN(ends.getTime()) ? null : ends;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** Reject pre-calibration readings (sensor still warming or time before ends). */
+function warmupRejectReason(sensor, dto, warmupEndsAt) {
+  const status = String(sensor.Status || '').toLowerCase();
+  if (status === 'warmup') {
+    return 'Sensor is still in warmup cooldown; readings are not accepted yet.';
+  }
+  if (!warmupEndsAt) return null;
+  const t = new Date(dto.measurementTime);
+  if (Number.isNaN(t.getTime())) return null;
+  if (t.getTime() < warmupEndsAt.getTime()) {
+    return 'measurementTime is during sensor warmup cooldown.';
+  }
+  return null;
 }
 
 function getWriteStats() {
@@ -811,27 +870,18 @@ async function saveMeasurement(userId, body) {
   }
 
   const spPath = useStoredProcedureWrite();
-  let sensor;
   let t = process.hrtime.bigint();
 
-  if (spPath) {
-    // Lifecycle/ownership enforced inside SP (saves one RTT).
-    // Still validate shapes client-side with a lightweight sensor stub.
-    sensor = {
-      Id: Number(body.sensorId),
-      DeviceId: null,
-      StartedAt: null,
-      ExpiresAt: null,
-    };
-    recordStage('sensor_resolve', Number(process.hrtime.bigint() - t) / 1e6);
-  } else {
-    sensor = await resolveSensor(body.sensorId, userId, {
-      requireExplicit: true,
-    });
-    recordStage('sensor_resolve', Number(process.hrtime.bigint() - t) / 1e6);
-  }
+  // Always resolve for warmup / ownership validation (cooldown must not insert).
+  const sensor = await resolveSensor(body.sensorId, userId, {
+    requireExplicit: true,
+  });
+  recordStage('sensor_resolve', Number(process.hrtime.bigint() - t) / 1e6);
 
-  const error = validateReading(sensor, body);
+  const warmupEndsAt = await resolveWarmupEndsAt(userId, sensor);
+  const error =
+    validateReading(sensor, body) ||
+    warmupRejectReason(sensor, body, warmupEndsAt);
   if (error) throw new HttpError(400, error);
 
   body.measurementTime = exactSecond(body.measurementTime).toISOString();

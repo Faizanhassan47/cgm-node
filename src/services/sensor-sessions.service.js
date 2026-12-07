@@ -64,71 +64,32 @@ function view(row) {
 }
 
 /**
- * True when this BLE/serial was already stored for the user (CGMDevices)
- * longer than a warm-up window, or they already finished a session for it.
- * Used so reconnect / login never restarts the Home cooldown.
+ * Skip warm-up only when this BLE already has a live `active` session
+ * (true reconnect). A new wear after unpair / `ended` must insert
+ * `warming_up` even if the serial was paired before.
  */
 async function shouldSkipWarmupForIdentity(userId, sensorId) {
   const key = devices.normalizeBleKey(sensorId);
   if (!key) return false;
 
-  // Finished or already-active session for this hardware ⇒ reconnect.
   // Filter in JS — SQL REPLACE + bound params mixes Hostinger collations.
   const prior = await query(
     `SELECT id, sensor_id FROM sensor_sessions
      WHERE user_id = ?
-       AND status IN ('active', 'ended')`,
+       AND status = 'active'`,
     [userId],
   );
-  if (
-    prior.some((row) => devices.normalizeBleKey(row.sensor_id) === key)
-  ) {
-    return true;
-  }
-
-  const knownDevice = await devices.findByBleOrSerial(userId, sensorId);
-  if (!knownDevice?.CreatedAt) return false;
-  const created = new Date(knownDevice.CreatedAt);
-  if (Number.isNaN(created.getTime())) return false;
-  // Device already in CGMDevices longer than a warm-up window ⇒ not first wear.
-  return Date.now() - created.getTime() > warmupMinutes() * 60_000;
+  return prior.some((row) => devices.normalizeBleKey(row.sensor_id) === key);
 }
 
-/** Promote warming_up → active when the clock has elapsed (or known BLE reuse). */
+/** Promote warming_up → active only when the warm-up clock has elapsed. */
 async function promoteIfDue(row, userId) {
   if (!row || row.status !== 'warming_up') return row;
 
   const ends = row.warmup_ends_at ? new Date(row.warmup_ends_at) : null;
   const pastClock =
     ends && !Number.isNaN(ends.getTime()) && ends.getTime() <= Date.now();
-
-  let knownReuse = false;
-  if (!pastClock) {
-    try {
-      const key = devices.normalizeBleKey(row.sensor_id);
-      const olderDone = await query(
-        `SELECT id, sensor_id FROM sensor_sessions
-         WHERE user_id = ?
-           AND status IN ('active', 'ended')
-           AND id < ?`,
-        [userId, row.id],
-      ).then((rows) =>
-        rows.filter((r) => devices.normalizeBleKey(r.sensor_id) === key),
-      );
-      const device = await devices.findByBleOrSerial(userId, row.sensor_id);
-      const created = device?.CreatedAt ? new Date(device.CreatedAt) : null;
-      const devicePastWarmup =
-        created &&
-        !Number.isNaN(created.getTime()) &&
-        Date.now() - created.getTime() > warmupMinutes() * 60_000;
-      // Promote stuck warm-ups for hardware that was already in CGMDevices.
-      knownReuse = olderDone.length > 0 || !!devicePastWarmup;
-    } catch (_) {
-      knownReuse = false;
-    }
-  }
-
-  if (!pastClock && !knownReuse) return row;
+  if (!pastClock) return row;
 
   await query(
     `UPDATE sensor_sessions
@@ -141,7 +102,7 @@ async function promoteIfDue(row, userId) {
     ...row,
     status: 'active',
     remaining_seconds: 0,
-    warmup_ends_at: pastClock ? row.warmup_ends_at : new Date(),
+    warmup_ends_at: row.warmup_ends_at,
   };
 }
 

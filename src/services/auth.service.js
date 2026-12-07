@@ -40,9 +40,61 @@ function logAuthActivity(user, action, summary, extra = {}) {
   });
 }
 
+/**
+ * Active / warming sensor session for login payload so the app can route to
+ * the 2h cooldown screen (or Home) without a second Sensors API call.
+ * Failures are non-fatal — auth still succeeds.
+ */
+async function loadSensorCooldownForUser(userId) {
+  try {
+    const sensorSessions = require('./sensor-sessions.service');
+    const session = await sensorSessions.currentSession(userId);
+    if (!session) {
+      return {
+        sensorSession: null,
+        sensorCooldown: {
+          inCooldown: false,
+          status: null,
+          activatedAt: null,
+          warmupEndsAt: null,
+          remainingSeconds: 0,
+        },
+      };
+    }
+    const status = String(session.status || '').toLowerCase();
+    const remaining = Math.max(0, Number(session.remainingSeconds) || 0);
+    const inCooldown = status === 'warming_up' && remaining > 0;
+    return {
+      sensorSession: session,
+      sensorCooldown: {
+        inCooldown,
+        status: session.status || null,
+        sensorId: session.sensorId || null,
+        activatedAt: session.activatedAt || session.startedAt || null,
+        warmupEndsAt: session.warmupEndsAt || null,
+        remainingSeconds: remaining,
+      },
+    };
+  } catch (_) {
+    return {
+      sensorSession: null,
+      sensorCooldown: {
+        inCooldown: false,
+        status: null,
+        activatedAt: null,
+        warmupEndsAt: null,
+        remainingSeconds: 0,
+      },
+    };
+  }
+}
+
 async function authResponse(user, deviceId) {
   const profiles = await query(
-    'SELECT ProfileCompleted, PreferredGlucoseUnit, ProfilePictureUrl FROM PatientProfile WHERE UserId=? LIMIT 1',
+    `SELECT ProfileCompleted, PreferredGlucoseUnit, ProfilePictureUrl,
+            TargetLow, TargetHigh, UrgentLowThreshold, UrgentHighThreshold,
+            CriticalGlucoseAlertsEnabled, PushNotificationsEnabled
+     FROM PatientProfile WHERE UserId=? LIMIT 1`,
     [user.Id],
   );
   const profile = profiles[0] || {};
@@ -63,6 +115,19 @@ async function authResponse(user, deviceId) {
   const refreshToken = signRefreshToken(user, deviceId);
   await ensureAuthTables();
   await query('UPDATE Users SET AccessToken=? WHERE Id=?', [accessToken, user.Id]);
+  const { sensorSession, sensorCooldown } = await loadSensorCooldownForUser(user.Id);
+  const glucoseThresholds = {
+    targetLow: Number(profile.TargetLow ?? 80),
+    targetHigh: Number(profile.TargetHigh ?? 130),
+    urgentLowThreshold: Number(profile.UrgentLowThreshold ?? 55),
+    urgentHighThreshold: Number(profile.UrgentHighThreshold ?? 250),
+    criticalGlucoseAlertsEnabled: Boolean(
+      profile.CriticalGlucoseAlertsEnabled ?? true,
+    ),
+    pushNotificationsEnabled: Boolean(
+      profile.PushNotificationsEnabled ?? true,
+    ),
+  };
   return {
     success: true,
     message: 'Authentication successful.',
@@ -84,7 +149,14 @@ async function authResponse(user, deviceId) {
       profilePictureUrl,
       hasProfilePicture: Boolean(customKey || profilePictureUrl),
       hasCustomProfilePicture: Boolean(customKey),
+      // Also nested on user for MeStore parity.
+      ...glucoseThresholds,
     },
+    // Flutter: route to cooldown vs Home; also persist for offline reopen.
+    sensorSession,
+    sensorCooldown,
+    // Flutter: offline local glucose alerts without waiting for Profile API.
+    glucoseThresholds,
   };
 }
 

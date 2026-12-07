@@ -95,24 +95,17 @@ async function start(userId, body) {
     [userId],
   );
 
-  const prior = await query(
-    `SELECT Id FROM Sensors WHERE UserId=? AND SensorIdentifier=? ORDER BY StartedAt DESC LIMIT 1`,
-    [userId, serial],
-  );
-  // Known BLE/serial already in CGMDevices (reconnect) → skip Home cooldown.
-  let knownBle = false;
-  try {
-    knownBle = await sensorSessions.shouldSkipWarmupForIdentity(userId, serial);
-  } catch (_) {
-    knownBle = false;
-  }
+  // New start always runs warm-up unless the client explicitly skips
+  // (reconnect-after-ready). Prior Sensors rows / known BLE alone must not
+  // force status=active while Home still shows the countdown.
   const clientSkip =
     body.skipWarmup === true ||
     String(body.skipWarmup || '').toLowerCase() === 'true' ||
     Number(body.warmupMinutes) === 0;
-  const isNewHardware = !prior.length && !knownBle && !clientSkip;
   const requestedWarmup = body.warmupMinutes ?? 120;
-  const warmupMinutes = isNewHardware ? Math.max(0, Number(requestedWarmup) || 0) : 0;
+  const warmupMinutes = clientSkip
+    ? 0
+    : Math.max(0, Number(requestedWarmup) || 0);
   const isImmediate = warmupMinutes === 0;
 
   const result = await query(
@@ -129,13 +122,13 @@ async function start(userId, body) {
   const rows = await query('SELECT * FROM Sensors WHERE Id=? LIMIT 1', [result.insertId]);
   const sensor = rows[0];
 
-  // Keep sensor_sessions in sync (same serial reuses the warm-up clock).
+  // Keep sensor_sessions in sync with the same warm-up clock.
   let session = null;
   try {
     session = await sensorSessions.activate(userId, {
       sensorId: serial,
       replace: true,
-      skipWarmup: !isNewHardware || warmupMinutes === 0,
+      skipWarmup: clientSkip || warmupMinutes === 0,
       warmupMinutes,
     });
     if (session?.status === 'warming_up' && session.warmupEndsAt) {

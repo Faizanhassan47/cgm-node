@@ -86,43 +86,89 @@ async function listUsers({ q = '', page = 1, pageSize = 20 } = {}) {
   );
   const total = Number(countRows[0]?.total || 0);
 
-  const rows = await query(
-    `SELECT
-       u.Id AS id,
-       u.FullName AS fullName,
-       u.Email AS email,
-       COALESCE(u.Role, 'User') AS role,
-       u.IsActive AS isActive,
-       u.AuthProvider AS authProvider,
-       u.EmailVerified AS emailVerified,
-       u.LastLoginAt AS lastLoginAt,
-       u.LastLoginDeviceInfo AS lastLoginDeviceInfo,
-       u.CreatedAt AS createdAt,
-       COALESCE(p.ProfileCompleted, 0) AS profileCompleted,
-       p.PhoneNumber AS phoneNumber
-     FROM Users u
-     LEFT JOIN PatientProfile p ON p.UserId = u.Id
-     ${where}
-     ORDER BY u.Id DESC
-     LIMIT ? OFFSET ?`,
-    [...params, safeSize, offset],
-  );
+  let rows;
+  try {
+    rows = await query(
+      `SELECT
+         u.Id AS id,
+         u.FullName AS fullName,
+         u.Email AS email,
+         COALESCE(u.Role, 'User') AS role,
+         u.IsActive AS isActive,
+         u.AuthProvider AS authProvider,
+         u.EmailVerified AS emailVerified,
+         u.LastLoginAt AS lastLoginAt,
+         u.LastLoginDeviceInfo AS lastLoginDeviceInfo,
+         u.CreatedAt AS createdAt,
+         COALESCE(p.ProfileCompleted, 0) AS profileCompleted,
+         p.PhoneNumber AS phoneNumber,
+         g.GlucoseValue AS lastGlucoseValue,
+         g.MeasurementTime AS lastReadingAt
+       FROM Users u
+       LEFT JOIN PatientProfile p ON p.UserId = u.Id
+       LEFT JOIN GlucoseMeasurements g
+         ON g.UserId = u.Id
+        AND g.MeasurementTime = (
+          SELECT MAX(g2.MeasurementTime)
+          FROM GlucoseMeasurements g2
+          WHERE g2.UserId = u.Id
+        )
+       ${where}
+       ORDER BY u.Id DESC
+       LIMIT ? OFFSET ?`,
+      [...params, safeSize, offset],
+    );
+  } catch (err) {
+    console.warn(
+      '[ADMIN] listUsers glucose join failed, falling back:',
+      err?.message || err,
+    );
+    rows = await query(
+      `SELECT
+         u.Id AS id,
+         u.FullName AS fullName,
+         u.Email AS email,
+         COALESCE(u.Role, 'User') AS role,
+         u.IsActive AS isActive,
+         u.AuthProvider AS authProvider,
+         u.EmailVerified AS emailVerified,
+         u.LastLoginAt AS lastLoginAt,
+         u.LastLoginDeviceInfo AS lastLoginDeviceInfo,
+         u.CreatedAt AS createdAt,
+         COALESCE(p.ProfileCompleted, 0) AS profileCompleted,
+         p.PhoneNumber AS phoneNumber
+       FROM Users u
+       LEFT JOIN PatientProfile p ON p.UserId = u.Id
+       ${where}
+       ORDER BY u.Id DESC
+       LIMIT ? OFFSET ?`,
+      [...params, safeSize, offset],
+    );
+  }
 
   return {
-    items: rows.map((r) => ({
-      id: r.id,
-      fullName: r.fullName,
-      email: r.email,
-      role: r.role || 'User',
-      isActive: Boolean(r.isActive),
-      authProvider: r.authProvider || 'Email',
-      emailVerified: Boolean(r.emailVerified),
-      lastLoginAt: r.lastLoginAt,
-      lastLoginDeviceInfo: r.lastLoginDeviceInfo,
-      createdAt: r.createdAt,
-      profileCompleted: Boolean(r.profileCompleted),
-      phoneNumber: r.phoneNumber || null,
-    })),
+    items: rows.map((r) => {
+      const lastGlucoseValue =
+        r.lastGlucoseValue == null
+          ? null
+          : Math.round(Number(r.lastGlucoseValue));
+      return {
+        id: r.id,
+        fullName: r.fullName,
+        email: r.email,
+        role: r.role || 'User',
+        isActive: Boolean(r.isActive),
+        authProvider: r.authProvider || 'Email',
+        emailVerified: Boolean(r.emailVerified),
+        lastLoginAt: r.lastLoginAt,
+        lastLoginDeviceInfo: r.lastLoginDeviceInfo,
+        lastReadingAt: r.lastReadingAt || null,
+        lastGlucoseValue,
+        createdAt: r.createdAt,
+        profileCompleted: Boolean(r.profileCompleted),
+        phoneNumber: r.phoneNumber || null,
+      };
+    }),
     page: safePage,
     pageSize: safeSize,
     total,
