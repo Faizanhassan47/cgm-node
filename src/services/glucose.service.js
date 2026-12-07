@@ -282,12 +282,11 @@ async function resolveSensor(sensorId, userId, { requireExplicit = false } = {})
 }
 
 /**
- * First-wear 2h calibration: no glucose rows until warmup_ends_at.
- * Returns Date or null.
+ * Warm-up clock lookup kept for clients that still show a countdown.
+ * Readings are accepted immediately — no server-side delay/reject.
  */
 async function resolveWarmupEndsAt(userId, sensor) {
   const status = String(sensor.Status || '').toLowerCase();
-  // Sensors.Status=Warmup stores ActivatedAt as the warmup end clock.
   if (status === 'warmup' && sensor.ActivatedAt) {
     const ends = new Date(sensor.ActivatedAt);
     if (!Number.isNaN(ends.getTime())) return ends;
@@ -299,7 +298,6 @@ async function resolveWarmupEndsAt(userId, sensor) {
   if (!key) return null;
 
   try {
-    // Filter in JS — SQL REPLACE + bound params can mix Hostinger collations.
     const rows = await query(
       `SELECT sensor_id, warmup_ends_at, status
        FROM sensor_sessions
@@ -322,18 +320,8 @@ async function resolveWarmupEndsAt(userId, sensor) {
   }
 }
 
-/** Reject pre-calibration readings (sensor still warming or time before ends). */
-function warmupRejectReason(sensor, dto, warmupEndsAt) {
-  const status = String(sensor.Status || '').toLowerCase();
-  if (status === 'warmup') {
-    return 'Sensor is still in warmup cooldown; readings are not accepted yet.';
-  }
-  if (!warmupEndsAt) return null;
-  const t = new Date(dto.measurementTime);
-  if (Number.isNaN(t.getTime())) return null;
-  if (t.getTime() < warmupEndsAt.getTime()) {
-    return 'measurementTime is during sensor warmup cooldown.';
-  }
+/** No longer blocks inserts — warm-up is UI-only. */
+function warmupRejectReason() {
   return null;
 }
 
@@ -872,16 +860,12 @@ async function saveMeasurement(userId, body) {
   const spPath = useStoredProcedureWrite();
   let t = process.hrtime.bigint();
 
-  // Always resolve for warmup / ownership validation (cooldown must not insert).
   const sensor = await resolveSensor(body.sensorId, userId, {
     requireExplicit: true,
   });
   recordStage('sensor_resolve', Number(process.hrtime.bigint() - t) / 1e6);
 
-  const warmupEndsAt = await resolveWarmupEndsAt(userId, sensor);
-  const error =
-    validateReading(sensor, body) ||
-    warmupRejectReason(sensor, body, warmupEndsAt);
+  const error = validateReading(sensor, body);
   if (error) throw new HttpError(400, error);
 
   body.measurementTime = exactSecond(body.measurementTime).toISOString();

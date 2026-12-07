@@ -3,6 +3,7 @@
 const { query } = require('../config/db');
 const { HttpError } = require('../middlewares/errors');
 const sensorSessions = require('./sensor-sessions.service');
+const devices = require('./devices.service');
 
 function view(s, extra = {}) {
   const now = new Date();
@@ -31,22 +32,133 @@ function view(s, extra = {}) {
   };
 }
 
+/**
+ * Live sensor_sessions can exist without a matching IsActive Sensors row
+ * (session activate without startSensor, or Sensors expired while session stayed
+ * active). Glucose uploads need Sensors.Id — recreate/reactivate from the
+ * current session + CGMDevices without touching sensor_sessions.
+ */
+async function ensureFromSession(userId) {
+  let session = null;
+  try {
+    session = await sensorSessions.currentSession(userId);
+  } catch (_) {
+    return null;
+  }
+  const serial = String(session?.sensorId || '').trim();
+  if (!serial) return null;
+
+  const device = await devices.findByBleOrSerial(userId, serial);
+  if (!device) {
+    console.warn(
+      `[Sensors] ensureFromSession: no CGMDevices for user=${userId} serial=${serial}`,
+    );
+    return null;
+  }
+
+  const sessionWarm =
+    String(session.status || '').toLowerCase() === 'warming_up';
+  const sensorStatus = sessionWarm ? 'Warmup' : 'Active';
+  const warmupEnds = session.warmupEndsAt
+    ? new Date(session.warmupEndsAt)
+    : null;
+
+  const key = devices.normalizeBleKey(serial);
+  const candidates = await query(
+    `SELECT * FROM Sensors WHERE UserId=? ORDER BY Id DESC LIMIT 40`,
+    [userId],
+  );
+  const existing =
+    candidates.find(
+      (row) =>
+        String(row.SensorIdentifier || '').trim() === serial ||
+        devices.normalizeBleKey(row.SensorIdentifier) === key,
+    ) || null;
+
+  if (existing) {
+    await query(
+      `UPDATE Sensors SET IsActive=0, Status='Expired',
+       EndedAt=COALESCE(EndedAt, UTC_TIMESTAMP())
+       WHERE UserId=? AND IsActive=1 AND Id<>?`,
+      [userId, existing.Id],
+    );
+    await query(
+      `UPDATE Sensors SET
+         DeviceId=?,
+         SensorIdentifier=?,
+         Status=?,
+         IsActive=1,
+         EndedAt=NULL,
+         ActivatedAt=?,
+         ExpiresAt=COALESCE(ExpiresAt, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 DAY))
+       WHERE Id=?`,
+      [
+        device.Id,
+        serial,
+        sensorStatus,
+        sessionWarm && warmupEnds && !Number.isNaN(warmupEnds.getTime())
+          ? warmupEnds
+          : new Date(),
+        existing.Id,
+      ],
+    );
+    const rows = await query('SELECT * FROM Sensors WHERE Id=? LIMIT 1', [
+      existing.Id,
+    ]);
+    console.log(
+      `[Sensors] reactivated Id=${existing.Id} from session serial=${serial}`,
+    );
+    return rows[0] || null;
+  }
+
+  await query(
+    `UPDATE Sensors SET IsActive=0, Status='Expired',
+     EndedAt=COALESCE(EndedAt, UTC_TIMESTAMP())
+     WHERE UserId=? AND IsActive=1`,
+    [userId],
+  );
+
+  const activatedAt =
+    sessionWarm && warmupEnds && !Number.isNaN(warmupEnds.getTime())
+      ? warmupEnds
+      : new Date();
+  const result = await query(
+    `INSERT INTO Sensors(
+      UserId,DeviceId,SensorIdentifier,Status,StartedAt,ActivatedAt,ExpiresAt,IsActive
+    ) VALUES(?,?,?,?,UTC_TIMESTAMP(),?,DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 DAY),1)`,
+    [userId, device.Id, serial, sensorStatus, activatedAt],
+  );
+  const rows = await query('SELECT * FROM Sensors WHERE Id=? LIMIT 1', [
+    result.insertId,
+  ]);
+  console.log(
+    `[Sensors] created Id=${result.insertId} from session serial=${serial}`,
+  );
+  return rows[0] || null;
+}
+
 async function active(userId) {
-  const rows = await query(
+  let rows = await query(
     `SELECT * FROM Sensors
      WHERE UserId=? AND IsActive=1 AND Status<>'Expired'
      ORDER BY StartedAt DESC LIMIT 1`,
     [userId],
   );
-  if (!rows.length) throw new HttpError(404, 'No active sensor found.');
-  const s = rows[0];
+  if (!rows.length) {
+    const recovered = await ensureFromSession(userId);
+    if (!recovered) throw new HttpError(404, 'No active sensor found.');
+    rows = [recovered];
+  }
+  let s = rows[0];
   const now = new Date();
   if (s.ExpiresAt && new Date(s.ExpiresAt) <= now) {
     await query(
       `UPDATE Sensors SET Status='Expired', IsActive=0, EndedAt=COALESCE(EndedAt, ExpiresAt) WHERE Id=?`,
       [s.Id],
     );
-    throw new HttpError(404, 'No active sensor found.');
+    const recovered = await ensureFromSession(userId);
+    if (!recovered) throw new HttpError(404, 'No active sensor found.');
+    s = recovered;
   }
 
   let status = 'Active';
