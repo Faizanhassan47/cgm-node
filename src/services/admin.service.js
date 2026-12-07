@@ -435,6 +435,60 @@ async function resetPassword(userId, body) {
   };
 }
 
+async function updateUserRole(userId, body, actorUserId) {
+  await ensureAuthTables();
+  const id = Number(userId);
+  if (!Number.isFinite(id)) throw new HttpError(400, 'Invalid user id.');
+
+  const role = normalizeRole(body.role);
+  const actorId = Number(actorUserId);
+
+  if (Number.isFinite(actorId) && actorId === id) {
+    throw new HttpError(400, 'You cannot change your own role.');
+  }
+
+  const users = await query(
+    'SELECT Id, FullName, Email, Role, IsActive FROM Users WHERE Id=? LIMIT 1',
+    [id],
+  );
+  if (!users.length) throw new HttpError(404, 'User not found.');
+
+  const current = normalizeRole(users[0].Role || 'User');
+  if (current === role) {
+    return {
+      success: true,
+      message: `Role is already ${role}.`,
+      user: await getUser(id),
+    };
+  }
+
+  // Keep at least one admin in the system.
+  if (current === 'Admin' && role === 'User') {
+    const [adminCount] = await query(
+      `SELECT COUNT(*) AS total
+       FROM Users
+       WHERE LOWER(COALESCE(Role,'User'))='admin' AND IsActive=1`,
+    );
+    if (Number(adminCount?.total || 0) <= 1) {
+      throw new HttpError(400, 'Cannot demote the last active admin.');
+    }
+  }
+
+  await query(
+    `UPDATE Users
+     SET Role=?, AccessToken=NULL, TokenVersion=TokenVersion+1,
+         UpdatedAt=UTC_TIMESTAMP()
+     WHERE Id=?`,
+    [role, id],
+  );
+
+  return {
+    success: true,
+    message: `Role changed from ${current} to ${role}. User must sign in again.`,
+    user: await getUser(id),
+  };
+}
+
 async function listSensors({ q = '', page = 1, pageSize = 20 } = {}) {
   const safePage = Math.max(1, Number(page) || 1);
   const safeSize = Math.min(100, Math.max(1, Number(pageSize) || 20));
@@ -769,6 +823,7 @@ module.exports = {
   getUser,
   createUser,
   resetPassword,
+  updateUserRole,
   listSensors,
   listDevices,
   listRecentGlucose,

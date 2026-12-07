@@ -27,6 +27,11 @@ router.post(
   ...adminValidators.resetPassword,
   asyncHandler(ctrl.resetPassword),
 );
+router.patch(
+  '/users/:id/role',
+  ...adminValidators.updateRole,
+  asyncHandler(ctrl.updateUserRole),
+);
 router.get('/sensors', asyncHandler(ctrl.listSensors));
 router.get('/devices', asyncHandler(ctrl.listDevices));
 router.get('/glucose', asyncHandler(ctrl.listRecentGlucose));

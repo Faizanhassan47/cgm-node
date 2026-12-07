@@ -29,6 +29,16 @@ async function resetPassword(req, res) {
   res.json(await adminService.resetPassword(req.params.id, req.body || {}));
 }
 
+async function updateUserRole(req, res) {
+  res.json(
+    await adminService.updateUserRole(
+      req.params.id,
+      req.body || {},
+      req.user?.id ?? req.user?.sub,
+    ),
+  );
+}
+
 async function listSensors(req, res) {
   res.json(
     await adminService.listSensors({
@@ -92,6 +102,7 @@ module.exports = {
   getUser,
   createUser,
   resetPassword,
+  updateUserRole,
   listSensors,
   listDevices,
   listRecentGlucose,

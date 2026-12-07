@@ -119,6 +119,21 @@ const adminValidators = {
       .withMessage('Password must be 8–128 characters.'),
     validate,
   ],
+  updateRole: [
+    body('role')
+      .isString()
+      .trim()
+      .notEmpty()
+      .withMessage('role is required.')
+      .custom((value) => {
+        const r = String(value || '').trim().toLowerCase();
+        if (r !== 'user' && r !== 'admin') {
+          throw new Error('Role must be User or Admin.');
+        }
+        return true;
+      }),
+    validate,
+  ],
 };
 
 module.exports = { validate, authValidators, adminValidators };
