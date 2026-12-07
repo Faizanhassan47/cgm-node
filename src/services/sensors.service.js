@@ -264,7 +264,8 @@ async function start(userId, body) {
     console.error('[Sensors] sensor_sessions sync failed:', err.message || err);
   }
 
-  return view(sensor, { isNewHardware, warmupMinutes, session });
+  // New Sensors row is always inserted above — treat as new wear for clients.
+  return view(sensor, { isNewHardware: true, warmupMinutes, session });
 }
 
 async function stop(userId) {
