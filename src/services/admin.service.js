@@ -373,14 +373,36 @@ async function createUser(body) {
     throw new HttpError(400, 'Password must be 8–128 characters.');
   }
 
-  const existing = await query('SELECT Id FROM Users WHERE Email=? LIMIT 1', [
-    email,
-  ]);
+  const passwordHash = await hashPassword(password);
+
+  // Existing email → promote / update instead of creating a duplicate.
+  const existing = await query(
+    'SELECT Id, Role, Email FROM Users WHERE Email=? LIMIT 1',
+    [email],
+  );
   if (existing.length) {
-    throw new HttpError(400, 'An account with this email already exists.');
+    const userId = existing[0].Id;
+    const previousRole = normalizeRole(existing[0].Role || 'User');
+    await query(
+      `UPDATE Users
+       SET FullName=?, Email=?, PasswordHash=?, Role=?,
+           EmailVerified=1, IsActive=1, AuthProvider='Email',
+           AccessToken=NULL, TokenVersion=TokenVersion+1,
+           UpdatedAt=UTC_TIMESTAMP()
+       WHERE Id=?`,
+      [fullName, email, passwordHash, role, userId],
+    );
+    return {
+      success: true,
+      updated: true,
+      message:
+        previousRole === role
+          ? `${role} account updated (name, email, password).`
+          : `Existing ${previousRole} promoted to ${role}. Name, email, and password updated.`,
+      user: await getUser(userId),
+    };
   }
 
-  const passwordHash = await hashPassword(password);
   const result = await query(
     `INSERT INTO Users(
        FullName,Email,PasswordHash,AuthProvider,EmailVerified,IsActive,Role,
@@ -399,6 +421,7 @@ async function createUser(body) {
 
   return {
     success: true,
+    created: true,
     message: `${role} account created.`,
     user: await getUser(userId),
   };

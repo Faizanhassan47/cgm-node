@@ -22,7 +22,8 @@ async function getUser(req, res) {
 }
 
 async function createUser(req, res) {
-  res.status(201).json(await adminService.createUser(req.body || {}));
+  const result = await adminService.createUser(req.body || {});
+  res.status(result.updated ? 200 : 201).json(result);
 }
 
 async function resetPassword(req, res) {
