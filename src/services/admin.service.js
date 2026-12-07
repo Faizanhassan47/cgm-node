@@ -167,34 +167,63 @@ async function getUser(userId) {
     }
   }
 
+  let phoneByDeviceId = new Map();
+  try {
+    const phoneRows = await query(
+      `SELECT DeviceId, MobileDeviceId, MobileDeviceInfo, ConnectedAt, UpdatedAt
+       FROM DeviceConnectedPhones WHERE UserId=?`,
+      [id],
+    );
+    phoneByDeviceId = new Map(
+      phoneRows.map((p) => [
+        Number(p.DeviceId),
+        {
+          mobileDeviceId: p.MobileDeviceId || null,
+          mobileDeviceInfo: p.MobileDeviceInfo || null,
+          connectedAt: p.UpdatedAt || p.ConnectedAt || null,
+        },
+      ]),
+    );
+  } catch {
+    phoneByDeviceId = new Map();
+  }
+
   let devices = [];
   try {
     const deviceRows = await query(
       `SELECT Id, DeviceName, DeviceType, DeviceModel, SerialNumber, ConnectionStatus,
               IsActive, LastConnectedAt, CreatedAt
-       FROM CGMDevices WHERE UserId=? ORDER BY IsActive DESC, Id DESC LIMIT 10`,
+       FROM CGMDevices WHERE UserId=? ORDER BY IsActive DESC, Id DESC`,
       [id],
     );
-    devices = deviceRows.map((d) => ({
-      id: d.Id,
-      name: d.DeviceName || d.DeviceModel || d.SerialNumber || `Device ${d.Id}`,
-      deviceType: d.DeviceType || null,
-      model: d.DeviceModel || null,
-      serialNumber: d.SerialNumber || null,
-      connectionStatus: d.ConnectionStatus || null,
-      isActive: Boolean(d.IsActive),
-      lastSeenAt: d.LastConnectedAt || null,
-      createdAt: d.CreatedAt || null,
-    }));
+    devices = deviceRows.map((d) => {
+      const phone = phoneByDeviceId.get(Number(d.Id)) || null;
+      return {
+        id: d.Id,
+        name: d.DeviceName || d.DeviceModel || d.SerialNumber || `Device ${d.Id}`,
+        deviceType: d.DeviceType || null,
+        model: d.DeviceModel || null,
+        serialNumber: d.SerialNumber || null,
+        connectionStatus: d.ConnectionStatus || null,
+        isActive: Boolean(d.IsActive),
+        lastSeenAt: d.LastConnectedAt || null,
+        createdAt: d.CreatedAt || null,
+        connectedPhoneId: phone?.mobileDeviceId || null,
+        connectedPhoneInfo: phone?.mobileDeviceInfo || null,
+        connectedPhoneAt: phone?.connectedAt || null,
+      };
+    });
   } catch {
     devices = [];
   }
 
   let sensors = [];
   try {
+    // Sensors has no CreatedAt column — selecting it emptied the list via catch.
     const sensorRows = await query(
-      `SELECT Id, SensorIdentifier, Status, IsActive, StartedAt, ExpiresAt, ActivatedAt, CreatedAt
-       FROM Sensors WHERE UserId=? ORDER BY IsActive DESC, Id DESC LIMIT 10`,
+      `SELECT Id, DeviceId, SensorIdentifier, Status, IsActive,
+              StartedAt, ActivatedAt, ExpiresAt, EndedAt, LastReadingAt
+       FROM Sensors WHERE UserId=? ORDER BY IsActive DESC, Id DESC`,
       [id],
     );
     sensors = sensorRows.map((s) => {
@@ -210,18 +239,27 @@ async function getUser(userId) {
           dayLabel = `Day ${Math.min(day, 14)} of 14`;
         }
       }
+      const deviceId = s.DeviceId != null ? Number(s.DeviceId) : null;
+      const phone =
+        deviceId != null ? phoneByDeviceId.get(deviceId) || null : null;
       return {
         id: s.Id,
+        deviceId,
         sensorIdentifier: s.SensorIdentifier || null,
         status: s.Status || null,
         isActive: Boolean(s.IsActive),
         startedAt: started || null,
+        activatedAt: s.ActivatedAt || null,
         expiresAt: s.ExpiresAt || null,
-        createdAt: s.CreatedAt || null,
+        endedAt: s.EndedAt || null,
+        lastReadingAt: s.LastReadingAt || null,
         sessionLabel: dayLabel,
+        connectedPhoneInfo: phone?.mobileDeviceInfo || null,
+        connectedPhoneAt: phone?.connectedAt || null,
       };
     });
-  } catch {
+  } catch (err) {
+    console.warn('[ADMIN] getUser sensors query failed:', err?.message || err);
     sensors = [];
   }
 
@@ -534,12 +572,14 @@ async function listRecentGlucose({
   page = 1,
   pageSize = 25,
   userId,
+  sensorId,
   date,
   dateFrom,
   dateTo,
 } = {}) {
   const safePage = Math.max(1, Number(page) || 1);
-  const safeSize = Math.min(100, Math.max(1, Number(pageSize) || 25));
+  // Sensor/user filtered logs can be dense; allow larger pages for "All".
+  const safeSize = Math.min(1000, Math.max(1, Number(pageSize) || 25));
   const offset = (safePage - 1) * safeSize;
 
   const where = [];
@@ -549,6 +589,12 @@ async function listRecentGlucose({
   if (Number.isFinite(uid) && uid > 0) {
     where.push('g.UserId = ?');
     params.push(uid);
+  }
+
+  const sid = Number(sensorId);
+  if (Number.isFinite(sid) && sid > 0) {
+    where.push('g.SensorId = ?');
+    params.push(sid);
   }
 
   // Single calendar day filter (YYYY-MM-DD) → [day 00:00, next day 00:00)
@@ -631,6 +677,7 @@ async function listRecentGlucose({
       totalPages: Math.max(1, Math.ceil(total / safeSize) || 1),
       filters: {
         userId: Number.isFinite(uid) && uid > 0 ? uid : null,
+        sensorId: Number.isFinite(sid) && sid > 0 ? sid : null,
         date: /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : null,
       },
     };

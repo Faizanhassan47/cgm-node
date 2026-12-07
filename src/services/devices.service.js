@@ -3,7 +3,7 @@
 const { query } = require('../config/db');
 const { HttpError } = require('../middlewares/errors');
 
-function view(d) {
+function view(d, phone = null) {
   const created =
     d.CreatedAt instanceof Date
       ? d.CreatedAt.toISOString()
@@ -24,7 +24,52 @@ function view(d) {
     lastConnectedAt: d.LastConnectedAt,
     // Sensor life start — first row insert time (not LastConnectedAt).
     createdAt: created && !Number.isNaN(Date.parse(created)) ? created : null,
+    connectedPhoneId: phone?.MobileDeviceId || null,
+    connectedPhoneInfo: phone?.MobileDeviceInfo || null,
+    connectedPhoneAt: phone?.UpdatedAt || phone?.ConnectedAt || null,
   };
+}
+
+async function saveConnectedPhone(userId, deviceId, body) {
+  const info = String(
+    body?.mobileDeviceInfo || body?.deviceInfo || '',
+  ).trim();
+  const mobileId = String(
+    body?.mobileDeviceId || body?.clientDeviceId || '',
+  ).trim();
+  if (!info && !mobileId) return null;
+
+  await query(
+    `INSERT INTO DeviceConnectedPhones
+      (UserId, DeviceId, MobileDeviceId, MobileDeviceInfo, ConnectedAt, UpdatedAt)
+     VALUES (?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())
+     ON DUPLICATE KEY UPDATE
+      UserId = VALUES(UserId),
+      MobileDeviceId = COALESCE(VALUES(MobileDeviceId), MobileDeviceId),
+      MobileDeviceInfo = COALESCE(VALUES(MobileDeviceInfo), MobileDeviceInfo),
+      UpdatedAt = UTC_TIMESTAMP()`,
+    [userId, deviceId, mobileId || null, info || null],
+  );
+
+  const rows = await query(
+    `SELECT MobileDeviceId, MobileDeviceInfo, ConnectedAt, UpdatedAt
+     FROM DeviceConnectedPhones WHERE DeviceId=? LIMIT 1`,
+    [deviceId],
+  );
+  return rows[0] || null;
+}
+
+async function phoneForDevice(deviceId) {
+  try {
+    const rows = await query(
+      `SELECT MobileDeviceId, MobileDeviceInfo, ConnectedAt, UpdatedAt
+       FROM DeviceConnectedPhones WHERE DeviceId=? LIMIT 1`,
+      [deviceId],
+    );
+    return rows[0] || null;
+  } catch {
+    return null;
+  }
 }
 
 async function owned(id, userId) {
@@ -39,11 +84,16 @@ async function list(userId) {
     'SELECT * FROM CGMDevices WHERE UserId=? AND IsActive=1 ORDER BY Id DESC',
     [userId],
   );
-  return rows.map(view);
+  const out = [];
+  for (const row of rows) {
+    out.push(view(row, await phoneForDevice(row.Id)));
+  }
+  return out;
 }
 
 async function one(userId, id) {
-  return view(await owned(id, userId));
+  const row = await owned(id, userId);
+  return view(row, await phoneForDevice(row.Id));
 }
 
 /** Strip separators so `E2:78:E7:BD:06:93` matches `E278E7BD0693`. */
@@ -124,8 +174,12 @@ async function register(userId, body) {
         device.Id,
       ],
     );
+    const phone = await saveConnectedPhone(userId, device.Id, body);
     // Existing BLE/serial for this account → client must skip Home warm-up timer.
-    return { ...view(await owned(device.Id, userId)), isKnownDevice: true };
+    return {
+      ...view(await owned(device.Id, userId), phone),
+      isKnownDevice: true,
+    };
   }
 
   const result = await query(
@@ -145,8 +199,12 @@ async function register(userId, body) {
       body.batteryPercentage ?? null,
     ],
   );
+  const phone = await saveConnectedPhone(userId, result.insertId, body);
   // Brand-new BLE id → show cooldown and create sensor_sessions warm-up.
-  return { ...view(await owned(result.insertId, userId)), isKnownDevice: false };
+  return {
+    ...view(await owned(result.insertId, userId), phone),
+    isKnownDevice: false,
+  };
 }
 
 async function updateStatus(userId, id, body) {
