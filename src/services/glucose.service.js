@@ -1138,10 +1138,10 @@ function resolveRange(queryParams) {
 }
 
 async function history(userId, queryParams) {
-  // Default page size 100 — Flutter History "Load more" uses the same size.
+  // Flutter History loads 50 per page, then "Load more" for the next page.
   const page = Math.max(1, Number(queryParams.page) || 1);
   const requested =
-    Number(queryParams.pageSize || queryParams.limit || 100) || 100;
+    Number(queryParams.pageSize || queryParams.limit || 50) || 50;
   const pageSize = Math.min(50, Math.max(1, requested));
   const { start, end } = resolveRange(queryParams);
   if (

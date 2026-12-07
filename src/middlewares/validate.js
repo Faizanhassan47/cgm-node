@@ -36,7 +36,15 @@ const authValidators = {
     validate,
   ],
   refreshToken: [
-    body('refreshToken').isString().notEmpty().withMessage('refreshToken required.'),
+    // Body token (mobile) or HttpOnly cookie (web) — either is enough.
+    body().custom((_, { req }) => {
+      const fromBody = String(req.body?.refreshToken || '').trim();
+      const fromCookie = String(req.cookies?.refreshToken || '').trim();
+      if (!fromBody && !fromCookie) {
+        throw new Error('refreshToken required (body or cookie).');
+      }
+      return true;
+    }),
     validate,
   ],
   forgotPassword: [
@@ -60,7 +68,12 @@ const authValidators = {
     validate,
   ],
   changePassword: [
-    body('currentPassword').isString().notEmpty(),
+    // Optional: Google / first-time password set omits currentPassword.
+    // auth.service still requires it when Users.PasswordHash is already set.
+    body('currentPassword')
+      .optional({ values: 'falsy' })
+      .isString()
+      .withMessage('Current password must be a string.'),
     body('newPassword')
       .isString()
       .isLength({ min: 8, max: 128 })
@@ -104,6 +117,21 @@ const adminValidators = {
       .isString()
       .isLength({ min: 8, max: 128 })
       .withMessage('Password must be 8–128 characters.'),
+    validate,
+  ],
+  updateRole: [
+    body('role')
+      .isString()
+      .trim()
+      .notEmpty()
+      .withMessage('role is required.')
+      .custom((value) => {
+        const r = String(value || '').trim().toLowerCase();
+        if (r !== 'user' && r !== 'admin') {
+          throw new Error('Role must be User or Admin.');
+        }
+        return true;
+      }),
     validate,
   ],
 };

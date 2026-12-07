@@ -6,6 +6,9 @@ const devices = require('./devices.service');
 const {
   ensureSensorSessionColumns,
 } = require('../utils/ensure-sensor-session-columns');
+const { ensureAuthTables } = require('../utils/ensure-auth-tables');
+const { makeOtp, makeToken } = require('../utils/crypto');
+const { sendSensorUnpairOtp } = require('../utils/mail');
 
 /** Production default = 120. Set SENSOR_WARMUP_MINUTES=2 for local timing tests. */
 function warmupMinutes() {
@@ -289,11 +292,59 @@ async function currentSession(userId) {
 }
 
 /**
- * Permanent early removal after client multi-step confirmation.
+ * Email a 6-digit OTP (same style as password reset) before permanent unpair.
+ */
+async function requestUnpairOtp(userId) {
+  await ensureAuthTables();
+  await ensureSensorSessionColumns();
+
+  const row = await fetchCurrent(userId);
+  if (!row) throw new HttpError(404, 'No active sensor session found.');
+
+  const users = await query(
+    'SELECT Id, Email, FullName FROM Users WHERE Id=? LIMIT 1',
+    [userId],
+  );
+  const user = users[0];
+  const email = String(user?.Email || '')
+    .trim()
+    .toLowerCase();
+  if (!email) {
+    throw new HttpError(400, 'No email on this account to send a verification code.');
+  }
+
+  const otp = makeOtp();
+  const token = makeToken();
+  await query(
+    'UPDATE SensorUnpairRequests SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE UserId=? AND IsUsed=0',
+    [userId],
+  );
+  await query(
+    `INSERT INTO SensorUnpairRequests(UserId,Email,Token,OtpCode,ExpiresAt,IsUsed,CreatedAt)
+     VALUES(?,?,?,?,DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE),0,UTC_TIMESTAMP())`,
+    [userId, email, token, otp],
+  );
+  console.log(`[SENSOR] unpair OTP for ${email}: ${otp}`);
+  const sent = await sendSensorUnpairOtp(email, otp);
+  if (!sent) {
+    console.warn(
+      `[SENSOR] Unpair OTP email was not delivered to ${email}. OTP is still valid (see log above).`,
+    );
+  }
+  return {
+    success: true,
+    message: 'If the account exists, a verification code was sent to your email.',
+    emailHint: email.replace(/(.{2}).+(@.+)/, '$1***$2'),
+  };
+}
+
+/**
+ * Permanent early removal after client multi-step confirmation + email OTP.
  * Does NOT run for Bluetooth OFF, logout, or temporary disconnect.
  */
 async function permanentlyUnpair(userId, body = {}) {
   await ensureSensorSessionColumns();
+  await ensureAuthTables();
 
   const phrase = String(body.confirmPhrase || body.confirmation || '')
     .trim()
@@ -316,6 +367,27 @@ async function permanentlyUnpair(userId, body = {}) {
       'All permanent-removal acknowledgements are required.',
     );
   }
+
+  const otp = String(body.code || body.otp || body.otpCode || '').trim();
+  if (!/^\d{6}$/.test(otp)) {
+    throw new HttpError(
+      400,
+      'Enter the 6-digit verification code sent to your email.',
+    );
+  }
+  const otpRows = await query(
+    `SELECT Id FROM SensorUnpairRequests
+     WHERE UserId=? AND OtpCode=? AND IsUsed=0 AND ExpiresAt>UTC_TIMESTAMP()
+     ORDER BY CreatedAt DESC LIMIT 1`,
+    [userId, otp],
+  );
+  if (!otpRows.length) {
+    throw new HttpError(400, 'Invalid or expired verification code.');
+  }
+  await query(
+    'UPDATE SensorUnpairRequests SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE Id=?',
+    [otpRows[0].Id],
+  );
 
   const row = await fetchCurrent(userId);
   if (!row) throw new HttpError(404, 'No active sensor session found.');
@@ -440,6 +512,7 @@ module.exports = {
   activate,
   currentSession,
   markReady,
+  requestUnpairOtp,
   permanentlyUnpair,
   endOpenSessions,
   ACTIVE_STATUSES,

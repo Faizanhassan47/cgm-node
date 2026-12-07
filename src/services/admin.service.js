@@ -227,17 +227,42 @@ async function getUser(userId) {
       [id],
     );
     sensors = sensorRows.map((s) => {
-      const started = s.StartedAt || s.ActivatedAt;
+      const started = s.StartedAt || null;
+      const statusRaw = String(s.Status || '');
+      // Sensors.ActivatedAt historically stores warm-up END while Status=Warmup.
+      const warmupEndsAtRaw =
+        (s.IsActive &&
+          (session?.warmupEndsAt ||
+            (statusRaw === 'Warmup' || statusRaw === 'warming_up'
+              ? s.ActivatedAt
+              : null))) ||
+        (statusRaw === 'Warmup' || statusRaw === 'warming_up'
+          ? s.ActivatedAt
+          : null);
+      const ends = warmupEndsAtRaw ? new Date(warmupEndsAtRaw) : null;
+      const endsMs = ends && !Number.isNaN(ends.getTime()) ? ends.getTime() : null;
+      const inWarmup = !!(endsMs && endsMs > now && s.IsActive);
+      const remainingSeconds = inWarmup
+        ? Math.max(0, Math.floor((endsMs - now) / 1000))
+        : 0;
+
       let dayLabel = null;
-      if (started) {
-        const startMs = new Date(started).getTime();
+      const clockStart = started || (inWarmup ? null : s.ActivatedAt);
+      if (clockStart && !inWarmup) {
+        const startMs = new Date(clockStart).getTime();
         if (!Number.isNaN(startMs)) {
           const day = Math.max(
             1,
-            Math.floor((Date.now() - startMs) / (24 * 60 * 60 * 1000)) + 1,
+            Math.floor((now - startMs) / (24 * 60 * 60 * 1000)) + 1,
           );
           dayLabel = `Day ${Math.min(day, 14)} of 14`;
         }
+      } else if (inWarmup) {
+        const mins = Math.ceil(remainingSeconds / 60);
+        dayLabel =
+          mins >= 60
+            ? `Warm-up · ${Math.floor(mins / 60)}h ${mins % 60}m left`
+            : `Warm-up · ${mins}m left`;
       }
       const deviceId = s.DeviceId != null ? Number(s.DeviceId) : null;
       const phone =
@@ -246,7 +271,7 @@ async function getUser(userId) {
         id: s.Id,
         deviceId,
         sensorIdentifier: s.SensorIdentifier || null,
-        status: s.Status || null,
+        status: inWarmup ? 'Warmup' : statusRaw || null,
         isActive: Boolean(s.IsActive),
         startedAt: started || null,
         activatedAt: s.ActivatedAt || null,
@@ -379,6 +404,60 @@ async function resetPassword(userId, body) {
   return {
     success: true,
     message: 'Password reset successfully. The user must sign in again.',
+  };
+}
+
+async function updateUserRole(userId, body, actorUserId) {
+  await ensureAuthTables();
+  const id = Number(userId);
+  if (!Number.isFinite(id)) throw new HttpError(400, 'Invalid user id.');
+
+  const role = normalizeRole(body.role);
+  const actorId = Number(actorUserId);
+
+  if (Number.isFinite(actorId) && actorId === id) {
+    throw new HttpError(400, 'You cannot change your own role.');
+  }
+
+  const users = await query(
+    'SELECT Id, FullName, Email, Role, IsActive FROM Users WHERE Id=? LIMIT 1',
+    [id],
+  );
+  if (!users.length) throw new HttpError(404, 'User not found.');
+
+  const current = normalizeRole(users[0].Role || 'User');
+  if (current === role) {
+    return {
+      success: true,
+      message: `Role is already ${role}.`,
+      user: await getUser(id),
+    };
+  }
+
+  // Keep at least one admin in the system.
+  if (current === 'Admin' && role === 'User') {
+    const [adminCount] = await query(
+      `SELECT COUNT(*) AS total
+       FROM Users
+       WHERE LOWER(COALESCE(Role,'User'))='admin' AND IsActive=1`,
+    );
+    if (Number(adminCount?.total || 0) <= 1) {
+      throw new HttpError(400, 'Cannot demote the last active admin.');
+    }
+  }
+
+  await query(
+    `UPDATE Users
+     SET Role=?, AccessToken=NULL, TokenVersion=TokenVersion+1,
+         UpdatedAt=UTC_TIMESTAMP()
+     WHERE Id=?`,
+    [role, id],
+  );
+
+  return {
+    success: true,
+    message: `Role changed from ${current} to ${role}. User must sign in again.`,
+    user: await getUser(id),
   };
 }
 
@@ -584,11 +663,30 @@ async function listRecentGlucose({
 
   const where = [];
   const params = [];
+  let joinSensors = false;
 
-  const uid = Number(userId);
-  if (Number.isFinite(uid) && uid > 0) {
-    where.push('g.UserId = ?');
-    params.push(uid);
+  const term = String(q || '').trim();
+  if (term) {
+    joinSensors = true;
+    const like = `%${term}%`;
+    const numeric = Number(term);
+    if (Number.isFinite(numeric) && numeric > 0 && String(Math.trunc(numeric)) === term) {
+      where.push(
+        `(g.UserId = ? OR g.SensorId = ? OR u.FullName LIKE ? OR u.Email LIKE ? OR CAST(g.SensorId AS CHAR) LIKE ? OR s.SensorIdentifier LIKE ?)`,
+      );
+      params.push(numeric, numeric, like, like, like, like);
+    } else {
+      where.push(
+        `(CAST(g.UserId AS CHAR) LIKE ? OR u.FullName LIKE ? OR u.Email LIKE ? OR CAST(g.SensorId AS CHAR) LIKE ? OR s.SensorIdentifier LIKE ?)`,
+      );
+      params.push(like, like, like, like, like);
+    }
+  } else {
+    const uid = Number(userId);
+    if (Number.isFinite(uid) && uid > 0) {
+      where.push('g.UserId = ?');
+      params.push(uid);
+    }
   }
 
   const sid = Number(sensorId);
@@ -616,6 +714,9 @@ async function listRecentGlucose({
   }
 
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const sensorJoin = joinSensors
+    ? 'LEFT JOIN Sensors s ON s.Id = g.SensorId'
+    : '';
 
   // GlucoseMeasurements typically keys on (SensorId, MeasurementTime) — no Id column.
   try {
@@ -624,6 +725,8 @@ async function listRecentGlucose({
       const countRows = await query(
         `SELECT COUNT(*) AS total
          FROM GlucoseMeasurements g
+         LEFT JOIN Users u ON u.Id = g.UserId
+         ${sensorJoin}
          ${whereSql}`,
         params,
       );
@@ -639,12 +742,14 @@ async function listRecentGlucose({
          u.FullName AS userName,
          u.Email AS userEmail,
          g.SensorId AS sensorId,
+         ${joinSensors ? 's.SensorIdentifier AS sensorIdentifier,' : ''}
          g.GlucoseValue AS glucoseValue,
          g.MeasurementTime AS measurementTime,
          g.ReceivedAt AS receivedAt,
          g.Source AS source
        FROM GlucoseMeasurements g
        LEFT JOIN Users u ON u.Id = g.UserId
+       ${sensorJoin}
        ${whereSql}
        ORDER BY g.MeasurementTime DESC
        LIMIT ? OFFSET ?`,
@@ -665,6 +770,7 @@ async function listRecentGlucose({
         userName: r.userName || null,
         userEmail: r.userEmail || null,
         sensorId: r.sensorId,
+        sensorIdentifier: r.sensorIdentifier || null,
         glucoseValue:
           r.glucoseValue == null ? null : Math.round(Number(r.glucoseValue)),
         measurementTime: r.measurementTime,
@@ -697,6 +803,7 @@ module.exports = {
   getUser,
   createUser,
   resetPassword,
+  updateUserRole,
   listSensors,
   listDevices,
   listRecentGlucose,

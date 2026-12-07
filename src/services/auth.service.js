@@ -98,6 +98,115 @@ async function findUserById(id) {
   return rows[0] || null;
 }
 
+/**
+ * Soft-deleted accounts keep the same email row (IsActive=0).
+ * Reactivate in place so re-register / Google sign-in never hits duplicate email.
+ */
+async function reactivateUser(
+  userId,
+  {
+    fullName,
+    passwordHash,
+    authProvider,
+    googleSubjectId,
+    deviceId,
+    deviceInfo,
+    profilePictureUrl,
+    phoneNumber,
+    dateOfBirth,
+    gender,
+    preferredGlucoseUnit,
+  } = {},
+) {
+  await ensureAuthTables();
+  const sets = [
+    'IsActive=1',
+    'EmailVerified=1',
+    'AccessToken=NULL',
+    'TokenVersion=TokenVersion+1',
+    'LastLoginAt=UTC_TIMESTAMP()',
+    'UpdatedAt=UTC_TIMESTAMP()',
+  ];
+  const params = [];
+  if (fullName != null && String(fullName).trim()) {
+    sets.push('FullName=?');
+    params.push(String(fullName).trim());
+  }
+  if (passwordHash != null) {
+    sets.push('PasswordHash=?');
+    params.push(passwordHash);
+  }
+  if (authProvider) {
+    sets.push('AuthProvider=?');
+    params.push(authProvider);
+  }
+  if (googleSubjectId != null) {
+    sets.push('GoogleSubjectId=?');
+    params.push(googleSubjectId);
+  }
+  if (deviceId !== undefined) {
+    sets.push('LastLoginDeviceId=?');
+    params.push(deviceId || null);
+  }
+  if (deviceInfo !== undefined) {
+    sets.push('LastLoginDeviceInfo=?');
+    params.push(deviceInfo || null);
+  }
+  if (profilePictureUrl) {
+    sets.push('ProfilePictureUrl=COALESCE(ProfilePictureUrl, ?)');
+    params.push(profilePictureUrl);
+  }
+  params.push(userId);
+  await query(`UPDATE Users SET ${sets.join(', ')} WHERE Id=?`, params);
+
+  const profiles = await query(
+    'SELECT UserId FROM PatientProfile WHERE UserId=? LIMIT 1',
+    [userId],
+  );
+  if (!profiles.length) {
+    await query(
+      `INSERT INTO PatientProfile(
+        UserId,PhoneNumber,DateOfBirth,Gender,PreferredGlucoseUnit,Language,Theme,ProfileCompleted,CreatedAt
+      ) VALUES(?,?,?,?,?, 'English','System',0,UTC_TIMESTAMP())`,
+      [
+        userId,
+        phoneNumber || null,
+        dateOfBirth || null,
+        gender || null,
+        preferredGlucoseUnit || 'mg/dL',
+      ],
+    );
+  } else if (
+    phoneNumber != null ||
+    dateOfBirth != null ||
+    gender != null ||
+    preferredGlucoseUnit != null
+  ) {
+    await query(
+      `UPDATE PatientProfile SET
+         PhoneNumber=COALESCE(?, PhoneNumber),
+         DateOfBirth=COALESCE(?, DateOfBirth),
+         Gender=COALESCE(?, Gender),
+         PreferredGlucoseUnit=COALESCE(?, PreferredGlucoseUnit)
+       WHERE UserId=?`,
+      [
+        phoneNumber || null,
+        dateOfBirth || null,
+        gender || null,
+        preferredGlucoseUnit || null,
+        userId,
+      ],
+    );
+  }
+
+  try {
+    require('../middlewares/auth').invalidateActiveUserCache(userId);
+  } catch (_) {
+    /* ignore */
+  }
+  return findUserById(userId);
+}
+
 /** True when the request comes from the Flutter mobile app. */
 function isMobileAppClient(body) {
   const info = String(body?.deviceInfo || '').toLowerCase();
@@ -121,6 +230,28 @@ function resolveSignupRole(body) {
 function logOtp(kind, email, otp) {
   // Always log locally so OTP still works if SMTP is down.
   console.log(`[AUTH] ${kind} OTP for ${email}: ${otp}`);
+}
+
+/** Welcome after account is actually created (verify-email / Google signup). */
+async function deliverWelcomeEmail(fullName, email) {
+  const to = String(email || '').trim().toLowerCase();
+  if (!to) return false;
+  try {
+    // Await SMTP like verification OTP — fire-and-forget was dropped on Hostinger.
+    const sent = await sendWelcomeEmail(fullName, to);
+    if (!sent) {
+      console.warn(
+        `[AUTH] Welcome email was not delivered to ${to} (check SMTP_* env).`,
+      );
+    }
+    return sent;
+  } catch (err) {
+    console.error(
+      `[AUTH] Welcome email error for ${to}:`,
+      err && err.message ? err.message : err,
+    );
+    return false;
+  }
 }
 
 async function upsertPendingSignup(params) {
@@ -169,11 +300,18 @@ async function register(body) {
 
   const existing = await findUserByEmail(email);
   if (existing) {
-    if (existing.EmailVerified || existing.AuthProvider !== 'Email') {
-      throw new HttpError(400, 'An account with this email already exists. Please log in instead.');
+    if (existing.IsActive) {
+      if (existing.EmailVerified || existing.AuthProvider !== 'Email') {
+        throw new HttpError(
+          400,
+          'An account with this email already exists. Please log in instead.',
+        );
+      }
+      // Unverified incomplete signup — replace and start over.
+      await query('DELETE FROM PatientProfile WHERE UserId=?', [existing.Id]);
+      await query('DELETE FROM Users WHERE Id=?', [existing.Id]);
     }
-    await query('DELETE FROM PatientProfile WHERE UserId=?', [existing.Id]);
-    await query('DELETE FROM Users WHERE Id=?', [existing.Id]);
+    // Inactive (soft-deleted): keep the row; OTP verify will reactivate it.
   }
 
   await upsertPendingSignup({
@@ -190,7 +328,10 @@ async function register(body) {
     success: true,
     requiresEmailVerification: true,
     email,
-    message: 'Enter the 6-digit code we sent to your email to finish creating your account.',
+    reactivating: Boolean(existing && !existing.IsActive),
+    message: existing && !existing.IsActive
+      ? 'Enter the 6-digit code we sent to your email to reactivate your account.'
+      : 'Enter the 6-digit code we sent to your email to finish creating your account.',
   };
 }
 
@@ -210,9 +351,37 @@ async function verifyEmail(body) {
   if (pendingRows.length) {
     const pending = pendingRows[0];
     const clash = await findUserByEmail(email);
+    let user;
+
+    if (clash && !clash.IsActive) {
+      // Soft-deleted account → reactivate same row (no duplicate email insert).
+      user = await reactivateUser(clash.Id, {
+        fullName: String(pending.FullName || '').trim(),
+        passwordHash: pending.PasswordHash,
+        authProvider: 'Email',
+        deviceInfo: body.deviceInfo || null,
+        phoneNumber: pending.PhoneNumber || null,
+        dateOfBirth: pending.DateOfBirth || null,
+        gender: pending.Gender || null,
+        preferredGlucoseUnit: pending.PreferredGlucoseUnit || 'mg/dL',
+      });
+      await query(
+        'UPDATE PendingEmailSignups SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE Id=?',
+        [pending.Id],
+      );
+      logAuthActivity(user, 'register', 'Reactivated account', {
+        path: '/api/Auth/verify-email',
+      });
+      await deliverWelcomeEmail(user.FullName || pending.FullName, email);
+      return authResponse(user);
+    }
+
     if (clash) {
       if (clash.EmailVerified || clash.AuthProvider !== 'Email') {
-        throw new HttpError(400, 'An account with this email already exists. Please log in instead.');
+        throw new HttpError(
+          400,
+          'An account with this email already exists. Please log in instead.',
+        );
       }
       await query('DELETE FROM PatientProfile WHERE UserId=?', [clash.Id]);
       await query('DELETE FROM Users WHERE Id=?', [clash.Id]);
@@ -250,12 +419,11 @@ async function verifyEmail(body) {
       'UPDATE PendingEmailSignups SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE Id=?',
       [pending.Id],
     );
-    const user = await findUserById(userId);
+    user = await findUserById(userId);
     logAuthActivity(user, 'register', 'Registered a new account', {
       path: '/api/Auth/verify-email',
     });
-    // Fire-and-forget welcome — do not block auth tokens on SMTP.
-    void sendWelcomeEmail(user.FullName || pending.FullName, email).catch(() => {});
+    await deliverWelcomeEmail(user.FullName || pending.FullName, email);
     return authResponse(user);
   }
 
@@ -281,7 +449,7 @@ async function verifyEmail(body) {
   logAuthActivity(user, 'verify_email', 'Verified email', {
     path: '/api/Auth/verify-email',
   });
-  void sendWelcomeEmail(user.FullName, email).catch(() => {});
+  await deliverWelcomeEmail(user.FullName, email);
   return authResponse(user);
 }
 
@@ -340,11 +508,20 @@ async function login(body) {
   await ensureAuthTables();
   const email = String(body.email || '').trim().toLowerCase();
   const password = String(body.password || '');
-  const user = await findUserByEmail(email);
+  let user = await findUserByEmail(email);
   const ok = user && (await verifyPassword(password, user.PasswordHash));
   if (!user || !ok) throw new HttpError(401, 'Invalid email or password.');
   if (!user.IsActive) {
-    throw new HttpError(401, 'This account is disabled. Contact support to reactivate it.');
+    // Soft-deleted account with correct password → reactivate on login.
+    user = await reactivateUser(user.Id, {
+      deviceId: body.deviceId || null,
+      deviceInfo: body.deviceInfo || null,
+    });
+    logAuthActivity(user, 'login', 'Reactivated and signed in', {
+      path: '/api/Auth/login',
+      details: { deviceInfo: body.deviceInfo || null },
+    });
+    return authResponse(user, body.deviceId);
   }
   if (!user.EmailVerified && user.AuthProvider === 'Email') {
     throw new HttpError(401, 'Please verify your email before signing in.', {
@@ -377,6 +554,34 @@ async function refresh(body) {
   } catch {
     throw new HttpError(401, 'Invalid or expired refresh token.');
   }
+}
+
+/**
+ * Current user ("me"). Bearer token must match Users.AccessToken in DB
+ * (same contract the Flutter client expects after login / refresh).
+ */
+async function me(userId, accessTokenRaw) {
+  await ensureAuthTables();
+  const token = String(accessTokenRaw || '').trim();
+  if (!token) {
+    throw new HttpError(401, 'Access token missing.');
+  }
+  const rows = await query(
+    'SELECT Id, AccessToken, IsActive FROM Users WHERE Id=? LIMIT 1',
+    [userId],
+  );
+  const row = rows[0];
+  if (!row || !row.IsActive) {
+    throw new HttpError(401, 'Account is inactive.');
+  }
+  if (!row.AccessToken || String(row.AccessToken) !== token) {
+    throw new HttpError(
+      401,
+      'Access token is not registered. Please refresh.',
+    );
+  }
+  const profileService = require('./profile.service');
+  return profileService.getProfile(userId);
 }
 
 async function logoutAll(userId) {
@@ -562,7 +767,7 @@ async function deleteAccount(userId) {
   return {
     success: true,
     message:
-      'Account disabled successfully. Register again with this email and complete your details to reactivate it.',
+      'Your account has been deleted. You can register again with this email if needed.',
   };
 }
 
@@ -605,7 +810,12 @@ async function social(body) {
       if (byEmail.GoogleSubjectId && byEmail.GoogleSubjectId !== google.sub) {
         throw new HttpError(409, 'This email is linked to a different Google account.');
       }
-      if (!byEmail.GoogleSubjectId && byEmail.PasswordHash) {
+      // Active email/password account without Google link — do not steal it.
+      if (
+        byEmail.IsActive &&
+        !byEmail.GoogleSubjectId &&
+        byEmail.PasswordHash
+      ) {
         throw new HttpError(
           409,
           'An email/password account already exists for this address. Sign in with email, then link Google from profile.',
@@ -615,13 +825,32 @@ async function social(body) {
     }
   }
 
-  if (user && !user.IsActive) {
-    user = null;
-  }
-
   const picture = String(body.photoUrl || body.picture || google.picture || '').trim();
   const pictureUrl =
     picture.startsWith('https://') || picture.startsWith('http://') ? picture : '';
+
+  if (user && !user.IsActive) {
+    // Soft-deleted → reactivate same email row (fixes Duplicate entry on INSERT).
+    const fullName = String(
+      body.fullName || google.name || user.FullName || email.split('@')[0],
+    ).trim();
+    user = await reactivateUser(user.Id, {
+      fullName,
+      authProvider: 'Google',
+      googleSubjectId: google.sub,
+      deviceId: body.deviceId || null,
+      deviceInfo: body.deviceInfo || null,
+      profilePictureUrl: pictureUrl || null,
+      phoneNumber: body.phoneNumber || null,
+      dateOfBirth: body.dateOfBirth || null,
+      gender: body.gender || null,
+      preferredGlucoseUnit: body.preferredGlucoseUnit || 'mg/dL',
+    });
+    logAuthActivity(user, 'social_login', 'Reactivated with Google', {
+      path: '/api/Auth/social',
+    });
+    return authResponse(user, body.deviceId);
+  }
 
   if (!user) {
     await ensureAuthTables();
@@ -661,6 +890,7 @@ async function social(body) {
     logAuthActivity(user, 'social_login', 'Signed up with Google', {
       path: '/api/Auth/social',
     });
+    await deliverWelcomeEmail(user.FullName || fullName, email);
   } else {
     await query(
       `UPDATE Users SET GoogleSubjectId=?, EmailVerified=1, LastLoginAt=UTC_TIMESTAMP(),
@@ -700,6 +930,7 @@ module.exports = {
   resendVerification,
   login,
   refresh,
+  me,
   logoutAll,
   changePassword,
   forgot,

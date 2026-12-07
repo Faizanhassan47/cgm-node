@@ -4,28 +4,41 @@ const { jwtOptions } = require('../middlewares/auth');
 
 const REFRESH_COOKIE = 'refreshToken';
 
-function refreshCookieOptions() {
+function isHttpsRequest(req) {
+  if (!req) return process.env.NODE_ENV === 'production';
+  if (req.secure) return true;
+  const proto = String(req.headers?.['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return proto === 'https';
+}
+
+function refreshCookieOptions(req) {
   const days = jwtOptions().refreshDays;
+  const https = isHttpsRequest(req);
+  // Cross-site SPA (circle-dashboard → aima) needs SameSite=None + Secure.
+  // Local HTTP (Vite proxy) uses Lax so the cookie still sticks.
   return {
     httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'lax',
+    secure: https,
+    sameSite: https ? 'none' : 'lax',
     maxAge: days * 24 * 60 * 60 * 1000,
     path: '/',
   };
 }
 
 /** Set refresh JWT on an HttpOnly cookie (body token still returned for mobile). */
-function setRefreshCookie(res, refreshToken) {
+function setRefreshCookie(res, refreshToken, req) {
   if (!refreshToken) return;
-  res.cookie(REFRESH_COOKIE, refreshToken, refreshCookieOptions());
+  res.cookie(REFRESH_COOKIE, refreshToken, refreshCookieOptions(req));
 }
 
-function clearRefreshCookie(res) {
+function clearRefreshCookie(res, req) {
   res.clearCookie(REFRESH_COOKIE, {
     httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'lax',
+    secure: isHttpsRequest(req),
+    sameSite: isHttpsRequest(req) ? 'none' : 'lax',
     path: '/',
   });
 }

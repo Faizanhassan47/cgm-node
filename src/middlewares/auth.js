@@ -83,6 +83,7 @@ function requireAuth(req, _res, next) {
       audit('auth_refresh_as_access', { ip: clientIp(req), path: req.path });
       return next(new HttpError(401, 'Invalid access token.'));
     }
+    req.accessTokenRaw = token;
     req.user = {
       sub: Number(payload.sub),
       email: payload.email,

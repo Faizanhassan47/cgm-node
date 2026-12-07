@@ -1,6 +1,7 @@
 'use strict';
 
 const adminService = require('../services/admin.service');
+const familyService = require('../services/family.service');
 
 async function stats(_req, res) {
   res.json(await adminService.stats());
@@ -26,6 +27,16 @@ async function createUser(req, res) {
 
 async function resetPassword(req, res) {
   res.json(await adminService.resetPassword(req.params.id, req.body || {}));
+}
+
+async function updateUserRole(req, res) {
+  res.json(
+    await adminService.updateUserRole(
+      req.params.id,
+      req.body || {},
+      req.user?.id ?? req.user?.sub,
+    ),
+  );
 }
 
 async function listSensors(req, res) {
@@ -75,14 +86,26 @@ async function listActivityLogs(req, res) {
   );
 }
 
+async function listFamilyData(req, res) {
+  res.json(
+    await familyService.listFamilyData({
+      q: req.query.q,
+      page: req.query.page,
+      pageSize: req.query.pageSize,
+    }),
+  );
+}
+
 module.exports = {
   stats,
   listUsers,
   getUser,
   createUser,
   resetPassword,
+  updateUserRole,
   listSensors,
   listDevices,
   listRecentGlucose,
   listActivityLogs,
+  listFamilyData,
 };

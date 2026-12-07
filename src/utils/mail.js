@@ -277,10 +277,78 @@ async function sendWelcomeEmail(fullName, email) {
   }
 }
 
+async function sendFamilyCodeEmail(fullName, email, familyCode) {
+  const name = String(fullName || '').trim();
+  const code = String(familyCode || '').trim();
+  const subject = 'Your Circle Family invite code';
+  const text =
+    `Hello${name ? ` ${name.split(/\s+/)[0]}` : ''},\n\n` +
+    `Your Family Circle is ready. Share this invite code with caregivers:\n\n` +
+    `${code}\n\n` +
+    `Anyone with this code can join your circle in the Circle app.\n\n` +
+    `Best regards,\nCircle Support`;
+  const html = fillTemplate(
+    loadTemplate('family-code.html'),
+    commonVars({
+      NAME_SUFFIX: name ? `, ${name.split(/\s+/)[0]}` : '',
+      FAMILY_CODE: code,
+    }),
+  );
+  try {
+    const sent = await sendMail({
+      to: email,
+      subject,
+      text,
+      html,
+      attachments: brandAttachments(),
+    });
+    if (!sent) {
+      console.error(
+        `[MAIL] Family-code email for ${email} was not sent (SMTP not configured).`,
+      );
+    }
+    return sent;
+  } catch (err) {
+    console.error(`[MAIL] Family-code email failed for ${email}:`, err.message || err);
+    return false;
+  }
+}
+
+async function sendSensorUnpairOtp(email, otp) {
+  const subject = `${otp} is your Circle sensor removal code`;
+  const text =
+    `Hello,\n\nYour Circle sensor removal verification code is: ${otp}\n\n` +
+    `This 6-digit code expires in ${OTP_EXPIRES_MINUTES} minutes. Never share it with anyone.\n` +
+    `If you did not request permanent sensor unpair, ignore this email.\n\nBest regards,\nCircle Support`;
+  const html = fillTemplate(loadTemplate('sensor-unpair.html'), commonVars({
+    OTP_BOXES: otpBoxesHtml(otp),
+  }));
+  try {
+    const sent = await sendMail({
+      to: email,
+      subject,
+      text,
+      html,
+      attachments: brandAttachments(),
+    });
+    if (!sent) {
+      console.error(
+        `[MAIL] Sensor-unpair OTP for ${email} was not sent (SMTP not configured).`,
+      );
+    }
+    return sent;
+  } catch (err) {
+    console.error(`[MAIL] Sensor-unpair OTP failed for ${email}:`, err.message || err);
+    return false;
+  }
+}
+
 module.exports = {
   isConfigured,
   sendMail,
   sendVerificationOtp,
   sendPasswordResetOtp,
   sendWelcomeEmail,
+  sendFamilyCodeEmail,
+  sendSensorUnpairOtp,
 };

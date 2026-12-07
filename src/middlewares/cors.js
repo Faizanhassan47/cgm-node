@@ -2,11 +2,27 @@
 
 const cors = require('cors');
 
+/** Always allow local Vite + known Circle portal hosts (merged with env). */
+const DEFAULT_PORTAL_ORIGINS = [
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://localhost:4173',
+  'http://127.0.0.1:4173',
+  'https://circle-dashboard.gms-world.com',
+  'https://www.circle-dashboard.gms-world.com',
+  'https://cgm.gms-world.co',
+  'https://www.cgm.gms-world.co',
+  'https://aima.gms-world.com',
+  'https://www.aima.gms-world.com',
+];
+
 function corsOrigins() {
-  return String(process.env.CORS_ALLOWED_ORIGINS || '*')
+  const fromEnv = String(process.env.CORS_ALLOWED_ORIGINS || '*')
     .split(/[,;]/)
     .map((s) => s.trim())
     .filter(Boolean);
+  if (fromEnv.includes('*')) return ['*'];
+  return [...new Set([...DEFAULT_PORTAL_ORIGINS, ...fromEnv])];
 }
 
 function corsOriginChecker() {
@@ -33,7 +49,7 @@ function corsOriginChecker() {
     }
 
     if (origins.includes(origin)) return callback(null, true);
-    return callback(new Error('Not allowed by CORS'));
+    return callback(new Error(`Not allowed by CORS: ${origin}`));
   };
 }
 

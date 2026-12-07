@@ -89,17 +89,20 @@ function getEnv() {
       process.env.RATE_LIMIT_WINDOW_MS,
       15 * 60 * 1000,
     ),
+    // CGM phones sync glucose + Home often; 300/15m locked real users out.
     rateLimitMax: parseNumber(
       process.env.RATE_LIMIT_MAX,
-      perfBench ? 100000 : isProd ? 300 : 2000,
+      perfBench ? 100000 : isProd ? 3000 : 5000,
     ),
+    // Auth write routes only (login/register/…) — refresh/me are skipped.
+    // Shared by Flutter app + web portal; keep room for both on one IP.
     authRateLimitMax: parseNumber(
       process.env.AUTH_RATE_LIMIT_MAX,
-      perfBench ? 100000 : isProd ? 20 : 200,
+      perfBench ? 100000 : isProd ? 60 : 300,
     ),
     loginBurstMax: parseNumber(
       process.env.LOGIN_BURST_MAX,
-      perfBench ? 100000 : isProd ? 5 : 30,
+      perfBench ? 100000 : isProd ? 12 : 40,
     ),
     glucoseRateMax: parseNumber(
       process.env.GLUCOSE_RATE_MAX,
