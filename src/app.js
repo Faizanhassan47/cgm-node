@@ -86,6 +86,7 @@ const { alertsRouter, rulesRouter } = require('./routes/alerts.routes');
 const wellnessRoutes = require('./routes/wellness.routes');
 const homeRoutes = require('./routes/home.routes');
 const notificationEndpointsRoutes = require('./routes/notification-endpoints.routes');
+const apkDownloadRoutes = require('./routes/apk-download.routes');
 
 // ======================================================
 // CENTRALIZED API LOGGING
@@ -549,6 +550,16 @@ function createApp() {
       '/api/notification-endpoints'
     ),
     notificationEndpointsRoutes
+  );
+
+  // ====================================================
+  // APK DOWNLOAD (public — Circle Android install package)
+  // ====================================================
+
+  app.use(
+    '/api/apk-download',
+    traceRoute('apk-download.routes.js', '/api/apk-download'),
+    apkDownloadRoutes
   );
 
   // ====================================================
