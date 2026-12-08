@@ -882,11 +882,15 @@ async function social(body) {
       if (byEmail.GoogleSubjectId && byEmail.GoogleSubjectId !== google.sub) {
         throw new HttpError(409, 'This email is linked to a different Google account.');
       }
+      const existingProvider = String(byEmail.AuthProvider || '').toLowerCase();
       // Active email/password account without Google link — do not steal it.
+      // Exception: AuthProvider already Google but GoogleSubjectId missing
+      // (broken/legacy row) — allow sign-in to repair the link.
       if (
         byEmail.IsActive &&
         !byEmail.GoogleSubjectId &&
-        byEmail.PasswordHash
+        byEmail.PasswordHash &&
+        existingProvider !== 'google'
       ) {
         throw new HttpError(
           409,
@@ -965,7 +969,8 @@ async function social(body) {
     await deliverWelcomeEmail(user.FullName || fullName, email);
   } else {
     await query(
-      `UPDATE Users SET GoogleSubjectId=?, EmailVerified=1, LastLoginAt=UTC_TIMESTAMP(),
+      `UPDATE Users SET GoogleSubjectId=?, AuthProvider='Google', EmailVerified=1,
+       LastLoginAt=UTC_TIMESTAMP(),
        LastLoginDeviceId=COALESCE(?, LastLoginDeviceId), LastLoginDeviceInfo=COALESCE(?, LastLoginDeviceInfo),
        UpdatedAt=UTC_TIMESTAMP() WHERE Id=?`,
       [google.sub, body.deviceId || null, body.deviceInfo || null, user.Id],
