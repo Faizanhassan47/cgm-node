@@ -140,20 +140,16 @@ async function activate(userId, body) {
     body.replace === true ||
     String(body.replace || '').toLowerCase() === 'true';
 
-  let skipWarmup =
-    body.skipWarmup === true ||
-    String(body.skipWarmup || '').toLowerCase() === 'true' ||
-    Number(body.warmupMinutes) === 0 ||
-    Number(body.warmupHours) === 0;
-
-  // Known BLE in CGMDevices / prior sensor_sessions → never re-run 2h clock.
-  if (!skipWarmup) {
-    try {
-      skipWarmup = await shouldSkipWarmupForIdentity(userId, sensorId);
-    } catch (_) {
-      /* keep client flag */
-    }
+  // Client cannot skip first-wear warm-up (phone clock / skipWarmup body hacks).
+  // Only prior active identity or server env SENSOR_WARMUP_MINUTES=0 may skip.
+  let identitySkip = false;
+  try {
+    identitySkip = await shouldSkipWarmupForIdentity(userId, sensorId);
+  } catch (_) {
+    identitySkip = false;
   }
+  const minutes = warmupMinutes();
+  const skipWarmup = identitySkip || minutes === 0;
 
   const existing = await fetchCurrent(userId);
   if (existing) {
@@ -161,8 +157,9 @@ async function activate(userId, body) {
       devices.normalizeBleKey(existing.sensor_id) ===
       devices.normalizeBleKey(sensorId);
     if (same) {
-      // Same sensor reconnect — keep clock, but promote if due / skip requested.
-      if (skipWarmup && existing.status === 'warming_up') {
+      // Same sensor reconnect — keep clock. Never honor client skipWarmup to
+      // promote warming_up → active early (closes phone-clock / body loophole).
+      if (identitySkip && existing.status === 'warming_up') {
         await query(
           `UPDATE sensor_sessions
            SET status = 'active', warmup_ends_at = UTC_TIMESTAMP()
@@ -176,7 +173,7 @@ async function activate(userId, body) {
           warmup_ends_at: new Date(),
         });
       }
-      return view(existing);
+      return view(await promoteIfDue(existing, userId));
     }
     if (!replace) {
       throw new HttpError(
@@ -199,13 +196,8 @@ async function activate(userId, body) {
       [userId],
     );
 
-    const fromBody = Number(body.warmupMinutes);
-    const minutes =
-      Number.isFinite(fromBody) && fromBody >= 0
-        ? Math.floor(fromBody)
-        : warmupMinutes();
     const [result] = await connection.execute(
-      skipWarmup || minutes === 0
+      skipWarmup
         ? `INSERT INTO sensor_sessions (
              user_id, sensor_id, activated_at, warmup_ends_at, expires_at, status
            ) VALUES (
@@ -218,9 +210,7 @@ async function activate(userId, body) {
              ?, ?, UTC_TIMESTAMP(), DATE_ADD(UTC_TIMESTAMP(), INTERVAL ? MINUTE),
              DATE_ADD(UTC_TIMESTAMP(), INTERVAL ${SENSOR_LIFE_DAYS} DAY), 'warming_up'
            )`,
-      skipWarmup || minutes === 0
-        ? [userId, sensorId]
-        : [userId, sensorId, minutes],
+      skipWarmup ? [userId, sensorId] : [userId, sensorId, minutes],
     );
 
     const [rows] = await connection.execute(
