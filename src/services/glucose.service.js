@@ -282,8 +282,7 @@ async function resolveSensor(sensorId, userId, { requireExplicit = false } = {})
 }
 
 /**
- * Warm-up clock lookup kept for clients that still show a countdown.
- * Readings are accepted immediately — no server-side delay/reject.
+ * Warm-up clock lookup. Used to reject MySQL inserts until calibration ends.
  */
 async function resolveWarmupEndsAt(userId, sensor) {
   const status = String(sensor.Status || '').toLowerCase();
@@ -313,6 +312,11 @@ async function resolveWarmupEndsAt(userId, sensor) {
           .toUpperCase() === key,
     );
     if (!match?.warmup_ends_at) return null;
+    // Live warming_up session always defines the clock.
+    if (String(match.status || '').toLowerCase() === 'warming_up') {
+      const ends = new Date(match.warmup_ends_at);
+      return Number.isNaN(ends.getTime()) ? null : ends;
+    }
     const ends = new Date(match.warmup_ends_at);
     return Number.isNaN(ends.getTime()) ? null : ends;
   } catch (_) {
@@ -320,8 +324,23 @@ async function resolveWarmupEndsAt(userId, sensor) {
   }
 }
 
-/** No longer blocks inserts — warm-up is UI-only. */
-function warmupRejectReason() {
+/** Reject inserts while sensor_sessions / Sensors are still in warm-up. */
+function warmupRejectReason(sensor, warmupEndsAt) {
+  const status = String(sensor?.Status || '').toLowerCase();
+  const ends =
+    warmupEndsAt instanceof Date
+      ? warmupEndsAt
+      : warmupEndsAt
+        ? new Date(warmupEndsAt)
+        : sensor?.ActivatedAt && status === 'warmup'
+          ? new Date(sensor.ActivatedAt)
+          : null;
+  if (ends && !Number.isNaN(ends.getTime()) && ends.getTime() > Date.now()) {
+    return 'Sensor is still warming up. Readings are ignored until calibration completes.';
+  }
+  if (status === 'warmup') {
+    return 'Sensor is still warming up. Readings are ignored until calibration completes.';
+  }
   return null;
 }
 
@@ -865,6 +884,10 @@ async function saveMeasurement(userId, body) {
   });
   recordStage('sensor_resolve', Number(process.hrtime.bigint() - t) / 1e6);
 
+  const warmupEnds = await resolveWarmupEndsAt(userId, sensor);
+  const warmupBlock = warmupRejectReason(sensor, warmupEnds);
+  if (warmupBlock) throw new HttpError(409, warmupBlock);
+
   const error = validateReading(sensor, body);
   if (error) throw new HttpError(400, error);
 
@@ -1019,6 +1042,20 @@ async function syncBulk(userId, body) {
   const sensor = await resolveSensor(body.sensorId, userId, {
     requireExplicit: true,
   });
+  const warmupEnds = await resolveWarmupEndsAt(userId, sensor);
+  const warmupBlock = warmupRejectReason(sensor, warmupEnds);
+  if (warmupBlock) {
+    return {
+      inserted: 0,
+      duplicates: 0,
+      acknowledged: [],
+      skipped: body.measurements.map((d) => ({
+        measurementTime: d.measurementTime,
+        reason: warmupBlock,
+      })),
+      warmupBlocked: true,
+    };
+  }
   const accepted = [];
   const skipped = [];
 

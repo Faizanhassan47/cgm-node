@@ -131,6 +131,55 @@ async function fetchCurrent(userId, connection) {
   return rows[0];
 }
 
+/**
+ * One physical CGM serial can only belong to one live account.
+ * When a new user activates it, end other users' warming_up/active sessions
+ * and deactivate their Sensors rows for the same identifier.
+ */
+async function claimSensorAcrossUsers(userId, sensorId) {
+  const key = devices.normalizeBleKey(sensorId);
+  if (!key) return;
+
+  const live = await query(
+    `SELECT id, user_id, sensor_id FROM sensor_sessions
+     WHERE status IN ('warming_up', 'active')`,
+  );
+  for (const row of live) {
+    if (Number(row.user_id) === Number(userId)) continue;
+    if (devices.normalizeBleKey(row.sensor_id) !== key) continue;
+    await query(
+      `UPDATE sensor_sessions
+       SET status = 'ended',
+           unpaired_at = UTC_TIMESTAMP(),
+           unpair_reason = 'claimed_by_other_user'
+       WHERE id = ?`,
+      [row.id],
+    );
+    console.log(
+      `[SENSOR] ended session id=${row.id} user=${row.user_id} — claimed by user=${userId} serial=${sensorId}`,
+    );
+  }
+
+  const activeSensors = await query(
+    `SELECT Id, UserId, SensorIdentifier FROM Sensors WHERE IsActive = 1`,
+  );
+  for (const row of activeSensors) {
+    if (Number(row.UserId) === Number(userId)) continue;
+    if (devices.normalizeBleKey(row.SensorIdentifier) !== key) continue;
+    await query(
+      `UPDATE Sensors
+       SET IsActive = 0,
+           Status = 'Stopped',
+           EndedAt = COALESCE(EndedAt, UTC_TIMESTAMP())
+       WHERE Id = ?`,
+      [row.Id],
+    );
+    console.log(
+      `[SENSOR] stopped Sensors Id=${row.Id} user=${row.UserId} — claimed by user=${userId}`,
+    );
+  }
+}
+
 async function activate(userId, body) {
   await ensureSensorSessionColumns();
   const sensorId = String(body.sensorId || body.sensor_id || '').trim();
@@ -139,6 +188,9 @@ async function activate(userId, body) {
   const replace =
     body.replace === true ||
     String(body.replace || '').toLowerCase() === 'true';
+
+  // Physical sensor is exclusive — free it from any other account first.
+  await claimSensorAcrossUsers(userId, sensorId);
 
   // Client cannot skip first-wear warm-up (phone clock / skipWarmup body hacks).
   // Only prior active identity or server env SENSOR_WARMUP_MINUTES=0 may skip.
@@ -445,6 +497,7 @@ module.exports = {
   requestUnpairOtp,
   permanentlyUnpair,
   endOpenSessions,
+  claimSensorAcrossUsers,
   ACTIVE_STATUSES,
   shouldSkipWarmupForIdentity,
   SENSOR_LIFE_DAYS,

@@ -201,6 +201,13 @@ async function start(userId, body) {
     throw new HttpError(400, 'The selected device is not registered to this account.');
   }
 
+  // One serial → one live user. Drop other accounts' active Sensors rows.
+  try {
+    await sensorSessions.claimSensorAcrossUsers(userId, serial);
+  } catch (err) {
+    console.warn('[Sensors] claimSensorAcrossUsers:', err.message || err);
+  }
+
   await query(
     `UPDATE Sensors SET Status='Expired', IsActive=0, EndedAt=UTC_TIMESTAMP()
      WHERE UserId=? AND IsActive=1`,
