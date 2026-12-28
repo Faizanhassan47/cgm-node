@@ -27,7 +27,7 @@ async function createUser(req, res) {
 }
 
 async function resetPassword(req, res) {
-  res.json(await adminService.resetPassword(req.params.id, req.body || {}));
+  res.json(await adminService.resetPassword(req.params.id));
 }
 
 async function updateUserRole(req, res) {
@@ -66,6 +66,7 @@ async function listRecentGlucose(req, res) {
       page: req.query.page,
       pageSize: req.query.pageSize,
       userId: req.query.userId,
+      sensorId: req.query.sensorId,
       q: req.query.q,
       date: req.query.date,
       dateFrom: req.query.dateFrom,

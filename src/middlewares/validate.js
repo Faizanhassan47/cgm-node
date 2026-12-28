@@ -52,7 +52,11 @@ const authValidators = {
     validate,
   ],
   resetPassword: [
-    body('email').isEmail().withMessage('Valid email required.').normalizeEmail(),
+    body('email')
+      .optional({ values: 'falsy' })
+      .isEmail()
+      .withMessage('Valid email required.')
+      .normalizeEmail(),
     body('newPassword')
       .isString()
       .isLength({ min: 8, max: 128 })
@@ -63,8 +67,17 @@ const authValidators = {
       if (value == null || String(value).trim() === '') {
         throw new Error('Code or reset token required.');
       }
+      const token = String(value).trim();
+      const isJwt = token.split('.').length === 3;
+      if (!isJwt && !req.body?.email) {
+        throw new Error('Valid email required.');
+      }
       return true;
     }),
+    validate,
+  ],
+  resetLink: [
+    body('email').isEmail().withMessage('Valid email required.').normalizeEmail(),
     validate,
   ],
   changePassword: [
@@ -112,13 +125,7 @@ const adminValidators = {
       }),
     validate,
   ],
-  resetPassword: [
-    body('newPassword')
-      .isString()
-      .isLength({ min: 8, max: 128 })
-      .withMessage('Password must be 8–128 characters.'),
-    validate,
-  ],
+  resetPassword: [validate],
   updateRole: [
     body('role')
       .isString()

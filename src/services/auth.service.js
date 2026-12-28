@@ -5,8 +5,11 @@ const { HttpError } = require('../middlewares/errors');
 const {
   signAccessToken,
   signRefreshToken,
+  signPasswordResetToken,
   verifyToken,
+  verifyPasswordResetToken,
   jwtOptions,
+  PASSWORD_RESET_MINUTES,
 } = require('../middlewares/auth');
 const {
   hashPassword,
@@ -18,6 +21,8 @@ const {
 const {
   sendVerificationOtp,
   sendPasswordResetOtp,
+  sendPasswordResetLink,
+  buildPasswordResetUrl,
   sendWelcomeEmail,
 } = require('../utils/mail');
 const storage = require('./storage.service');
@@ -719,6 +724,82 @@ async function changePassword(userId, body) {
   }));
 }
 
+function looksLikeJwt(value) {
+  return String(value || '').split('.').length === 3;
+}
+
+async function findValidResetRequest(payload) {
+  const rows = await query(
+    `SELECT Id, UserId, Email FROM PasswordResetRequests
+     WHERE Token=? AND UserId=? AND IsUsed=0 AND ExpiresAt>UTC_TIMESTAMP()
+     ORDER BY CreatedAt DESC LIMIT 1`,
+    [String(payload.jti), Number(payload.sub)],
+  );
+  return rows[0] || null;
+}
+
+async function issuePasswordResetLink(user) {
+  await ensureAuthTables();
+  const email = String(user.Email || user.email || '')
+    .trim()
+    .toLowerCase();
+  if (!email) throw new HttpError(400, 'This user has no registered email.');
+
+  const jti = makeToken();
+  await query(
+    'UPDATE PasswordResetRequests SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE UserId=? AND IsUsed=0',
+    [user.Id ?? user.id],
+  );
+  await query(
+    `INSERT INTO PasswordResetRequests(UserId,Email,Token,OtpCode,ExpiresAt,IsUsed,CreatedAt)
+     VALUES(?,?,?,?,DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE),0,UTC_TIMESTAMP())`,
+    [user.Id ?? user.id, email, jti, ''],
+  );
+
+  const token = signPasswordResetToken(
+    { Id: user.Id ?? user.id, Email: email },
+    jti,
+  );
+  const resetUrl = buildPasswordResetUrl(token);
+  const sent = await sendPasswordResetLink(email, resetUrl);
+  return {
+    sent,
+    email,
+    expiresInMinutes: PASSWORD_RESET_MINUTES,
+  };
+}
+
+async function validateResetLink(token) {
+  const raw = String(token || '').trim();
+  if (!raw) return { valid: false, expired: true };
+  const checked = verifyPasswordResetToken(raw);
+  if (checked.expired) return { valid: false, expired: true };
+  if (!checked.ok) return { valid: false, expired: false };
+  await ensureAuthTables();
+  const row = await findValidResetRequest(checked.payload);
+  if (!row) return { valid: false, expired: true };
+  return { valid: true, expired: false, email: row.Email };
+}
+
+async function requestResetLink(body) {
+  const email = String(body.email || '').trim().toLowerCase();
+  if (!email) throw new HttpError(400, 'Email is required.');
+  await ensureAuthTables();
+  const user = await findUserByEmail(email);
+  if (user && user.IsActive) {
+    const result = await issuePasswordResetLink(user);
+    if (!result.sent) {
+      console.warn(
+        `[AUTH] Password-reset link was not delivered to ${email}.`,
+      );
+    }
+  }
+  return {
+    success: true,
+    message: 'If the account exists, a reset link was sent to your email.',
+  };
+}
+
 async function forgot(body) {
   const email = String(body.email || '').trim().toLowerCase();
   if (!email) {
@@ -793,26 +874,55 @@ async function resetPassword(body) {
   if (!tokenOrCode || !newPassword) {
     throw new HttpError(400, 'Reset token or code is required.');
   }
-  const rows = await query(
-    `SELECT Id,UserId FROM PasswordResetRequests
-     WHERE Email=? AND (Token=? OR OtpCode=?) AND IsUsed=0 AND ExpiresAt>UTC_TIMESTAMP()
-     ORDER BY CreatedAt DESC LIMIT 1`,
-    [email, tokenOrCode, tokenOrCode],
-  );
-  if (!rows.length) throw new HttpError(400, 'Invalid or expired reset token/code.');
+  if (newPassword.length < 8 || newPassword.length > 128) {
+    throw new HttpError(400, 'Password must be 8–128 characters.');
+  }
+
+  let resetRow = null;
+  if (looksLikeJwt(tokenOrCode)) {
+    const checked = verifyPasswordResetToken(tokenOrCode);
+    if (checked.expired) {
+      throw new HttpError(400, 'This reset link has expired.', {
+        code: 'LINK_EXPIRED',
+        expired: true,
+      });
+    }
+    if (!checked.ok) {
+      throw new HttpError(400, 'Invalid reset link.', { code: 'LINK_INVALID' });
+    }
+    resetRow = await findValidResetRequest(checked.payload);
+    if (!resetRow) {
+      throw new HttpError(400, 'This reset link has expired.', {
+        code: 'LINK_EXPIRED',
+        expired: true,
+      });
+    }
+  } else {
+    const rows = await query(
+      `SELECT Id,UserId FROM PasswordResetRequests
+       WHERE Email=? AND (Token=? OR OtpCode=?) AND IsUsed=0 AND ExpiresAt>UTC_TIMESTAMP()
+       ORDER BY CreatedAt DESC LIMIT 1`,
+      [email, tokenOrCode, tokenOrCode],
+    );
+    if (!rows.length) {
+      throw new HttpError(400, 'Invalid or expired reset token/code.');
+    }
+    resetRow = rows[0];
+  }
+
   const hash = await hashPassword(newPassword);
   await query(
     'UPDATE Users SET PasswordHash=?, TokenVersion=TokenVersion+1, UpdatedAt=UTC_TIMESTAMP() WHERE Id=?',
-    [hash, rows[0].UserId],
+    [hash, resetRow.UserId],
   );
   try {
-    require('../middlewares/auth').invalidateActiveUserCache(rows[0].UserId);
+    require('../middlewares/auth').invalidateActiveUserCache(resetRow.UserId);
   } catch (_) {
     /* ignore */
   }
   await query(
     'UPDATE PasswordResetRequests SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE Id=?',
-    [rows[0].Id],
+    [resetRow.Id],
   );
   return { success: true, message: 'Password reset successfully.' };
 }
@@ -1013,6 +1123,9 @@ module.exports = {
   forgot,
   verifyReset,
   resetPassword,
+  issuePasswordResetLink,
+  validateResetLink,
+  requestResetLink,
   deleteAccount,
   social,
 };

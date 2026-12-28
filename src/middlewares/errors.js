@@ -75,6 +75,15 @@ function errorHandler(err, req, res, _next) {
     Object.assign(body, err.extra);
   } else if (err.extra && status < 500 && isProd) {
     if (err.extra.code) body.code = err.extra.code;
+    if (err.extra.retryAfterSeconds != null) {
+      body.retryAfterSeconds = err.extra.retryAfterSeconds;
+    }
+    if (err.extra.resetCooldownUntil) {
+      body.resetCooldownUntil = err.extra.resetCooldownUntil;
+    }
+    if (err.extra.resetDisabledReason) {
+      body.resetDisabledReason = err.extra.resetDisabledReason;
+    }
   }
 
   if (status === 401 || status === 403) {

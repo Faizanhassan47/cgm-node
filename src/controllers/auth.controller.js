@@ -63,6 +63,14 @@ async function resetPassword(req, res) {
   res.json(await authService.resetPassword(req.body || {}));
 }
 
+async function validateResetLink(req, res) {
+  res.json(await authService.validateResetLink(req.query.token));
+}
+
+async function requestResetLink(req, res) {
+  res.json(await authService.requestResetLink(req.body || {}));
+}
+
 async function logout(req, res) {
   clearRefreshCookie(res, req);
   res.json(await authService.logoutAll(req.user.sub));
@@ -92,6 +100,8 @@ module.exports = {
   forgotPassword,
   verifyResetCode,
   resetPassword,
+  validateResetLink,
+  requestResetLink,
   logout,
   changePassword,
   deleteAccount,

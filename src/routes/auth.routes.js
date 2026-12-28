@@ -35,6 +35,15 @@ router.post(
   asyncHandler(ctrl.forgotPassword),
 );
 router.post('/verify-reset-code', asyncHandler(ctrl.verifyResetCode));
+router.get(
+  '/reset-password/validate',
+  asyncHandler(ctrl.validateResetLink),
+);
+router.post(
+  '/reset-link',
+  ...authValidators.resetLink,
+  asyncHandler(ctrl.requestResetLink),
+);
 router.post(
   '/reset-password',
   ...authValidators.resetPassword,

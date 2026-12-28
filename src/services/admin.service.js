@@ -7,11 +7,137 @@ const { ensureAuthTables } = require('../utils/ensure-auth-tables');
 const activityService = require('./activity.service');
 const storage = require('./storage.service');
 
+const RESET_COOLDOWN_MINUTES = 5;
+const RESET_COOLDOWN_REASON =
+  'Reset password is disabled for this user for 5 minutes after a reset email was sent.';
+
+function cooldownFromSeconds(seconds) {
+  const remaining = Math.max(0, Math.ceil(Number(seconds) || 0));
+  if (!remaining) {
+    return {
+      resetCooldownUntil: null,
+      resetCooldownSeconds: 0,
+      resetDisabledReason: null,
+    };
+  }
+  return {
+    resetCooldownUntil: new Date(Date.now() + remaining * 1000).toISOString(),
+    resetCooldownSeconds: remaining,
+    resetDisabledReason: RESET_COOLDOWN_REASON,
+  };
+}
+
+async function resetCooldownForUsers(ids) {
+  const map = new Map();
+  if (!ids.length) return map;
+  try {
+    const rows = await query(
+      `SELECT UserId AS userId,
+              MAX(TIMESTAMPDIFF(
+                SECOND,
+                UTC_TIMESTAMP(),
+                DATE_ADD(CreatedAt, INTERVAL ${RESET_COOLDOWN_MINUTES} MINUTE)
+              )) AS remainingSeconds
+       FROM PasswordResetRequests
+       WHERE UserId IN (${ids.map(() => '?').join(',')})
+         AND CreatedAt > DATE_SUB(UTC_TIMESTAMP(), INTERVAL ${RESET_COOLDOWN_MINUTES} MINUTE)
+       GROUP BY UserId`,
+      ids,
+    );
+    for (const row of rows) {
+      map.set(Number(row.userId), cooldownFromSeconds(row.remainingSeconds));
+    }
+  } catch (err) {
+    console.warn(
+      '[ADMIN] reset cooldown lookup failed:',
+      err?.message || err,
+    );
+  }
+  return map;
+}
+
+async function resetCooldownForUser(userId) {
+  const map = await resetCooldownForUsers([Number(userId)]);
+  return (
+    map.get(Number(userId)) || {
+      resetCooldownUntil: null,
+      resetCooldownSeconds: 0,
+      resetDisabledReason: null,
+    }
+  );
+}
+
 function normalizeRole(role) {
   const r = String(role || 'User').trim().toLowerCase();
   if (r === 'admin') return 'Admin';
   if (r === 'user') return 'User';
   throw new HttpError(400, 'Role must be User or Admin.');
+}
+
+async function resolveProfilePictureUrl(userPicture, profilePicture) {
+  const avatarKey =
+    storage.uploadedAvatarKey(profilePicture) ||
+    storage.uploadedAvatarKey(userPicture);
+  if (avatarKey) return storage.getDisplayUrl(avatarKey);
+  for (const candidate of [profilePicture, userPicture]) {
+    const url = String(candidate || '').trim();
+    if (url.startsWith('https://') || url.startsWith('http://')) return url;
+  }
+  return null;
+}
+
+function placeholders(count) {
+  return Array.from({ length: count }, () => '?').join(',');
+}
+
+async function sensorCountsForUsers(ids) {
+  const map = new Map();
+  if (!ids.length) return map;
+  try {
+    const rows = await query(
+      `SELECT UserId AS userId,
+              COUNT(*) AS sensorCount,
+              SUM(CASE WHEN IsActive=1 THEN 1 ELSE 0 END) AS activeSensorCount
+       FROM Sensors
+       WHERE UserId IN (${placeholders(ids.length)})
+       GROUP BY UserId`,
+      ids,
+    );
+    for (const row of rows) {
+      map.set(Number(row.userId), {
+        sensorCount: Number(row.sensorCount || 0),
+        activeSensorCount: Number(row.activeSensorCount || 0),
+      });
+    }
+  } catch {
+    // Sensors table may be missing.
+  }
+  return map;
+}
+
+async function previousGlucoseForUsers(ids) {
+  const map = new Map();
+  if (!ids.length) return map;
+  await Promise.all(
+    ids.map(async (id) => {
+      try {
+        const rows = await query(
+          `SELECT GlucoseValue AS glucoseValue
+           FROM GlucoseMeasurements
+           WHERE UserId=?
+           ORDER BY MeasurementTime DESC
+           LIMIT 1 OFFSET 1`,
+          [id],
+        );
+        if (rows[0]?.glucoseValue != null) {
+          map.set(Number(id), Math.round(Number(rows[0].glucoseValue)));
+        }
+      } catch {
+        // ignore per-user glucose lookup failures
+      }
+    }),
+  );
+  return map;
 }
 
 async function stats() {
@@ -100,6 +226,8 @@ async function listUsers({ q = '', page = 1, pageSize = 20 } = {}) {
          u.LastLoginAt AS lastLoginAt,
          u.LastLoginDeviceInfo AS lastLoginDeviceInfo,
          u.CreatedAt AS createdAt,
+         u.ProfilePictureUrl AS userPictureUrl,
+         p.ProfilePictureUrl AS profilePictureUrlRaw,
          COALESCE(p.ProfileCompleted, 0) AS profileCompleted,
          p.PhoneNumber AS phoneNumber,
          g.GlucoseValue AS lastGlucoseValue,
@@ -120,38 +248,79 @@ async function listUsers({ q = '', page = 1, pageSize = 20 } = {}) {
     );
   } catch (err) {
     console.warn(
-      '[ADMIN] listUsers glucose join failed, falling back:',
+      '[ADMIN] listUsers glucose/picture join failed, falling back:',
       err?.message || err,
     );
-    rows = await query(
-      `SELECT
-         u.Id AS id,
-         u.FullName AS fullName,
-         u.Email AS email,
-         COALESCE(u.Role, 'User') AS role,
-         u.IsActive AS isActive,
-         u.AuthProvider AS authProvider,
-         u.EmailVerified AS emailVerified,
-         u.LastLoginAt AS lastLoginAt,
-         u.LastLoginDeviceInfo AS lastLoginDeviceInfo,
-         u.CreatedAt AS createdAt,
-         COALESCE(p.ProfileCompleted, 0) AS profileCompleted,
-         p.PhoneNumber AS phoneNumber
-       FROM Users u
-       LEFT JOIN PatientProfile p ON p.UserId = u.Id
-       ${where}
-       ORDER BY u.Id DESC
-       LIMIT ? OFFSET ?`,
-      [...params, safeSize, offset],
-    );
+    try {
+      rows = await query(
+        `SELECT
+           u.Id AS id,
+           u.FullName AS fullName,
+           u.Email AS email,
+           COALESCE(u.Role, 'User') AS role,
+           u.IsActive AS isActive,
+           u.AuthProvider AS authProvider,
+           u.EmailVerified AS emailVerified,
+           u.LastLoginAt AS lastLoginAt,
+           u.LastLoginDeviceInfo AS lastLoginDeviceInfo,
+           u.CreatedAt AS createdAt,
+           u.ProfilePictureUrl AS userPictureUrl,
+           p.ProfilePictureUrl AS profilePictureUrlRaw,
+           COALESCE(p.ProfileCompleted, 0) AS profileCompleted,
+           p.PhoneNumber AS phoneNumber
+         FROM Users u
+         LEFT JOIN PatientProfile p ON p.UserId = u.Id
+         ${where}
+         ORDER BY u.Id DESC
+         LIMIT ? OFFSET ?`,
+        [...params, safeSize, offset],
+      );
+    } catch (err2) {
+      console.warn(
+        '[ADMIN] listUsers picture join failed, falling back:',
+        err2?.message || err2,
+      );
+      rows = await query(
+        `SELECT
+           u.Id AS id,
+           u.FullName AS fullName,
+           u.Email AS email,
+           COALESCE(u.Role, 'User') AS role,
+           u.IsActive AS isActive,
+           u.AuthProvider AS authProvider,
+           u.EmailVerified AS emailVerified,
+           u.LastLoginAt AS lastLoginAt,
+           u.LastLoginDeviceInfo AS lastLoginDeviceInfo,
+           u.CreatedAt AS createdAt,
+           COALESCE(p.ProfileCompleted, 0) AS profileCompleted,
+           p.PhoneNumber AS phoneNumber
+         FROM Users u
+         LEFT JOIN PatientProfile p ON p.UserId = u.Id
+         ${where}
+         ORDER BY u.Id DESC
+         LIMIT ? OFFSET ?`,
+        [...params, safeSize, offset],
+      );
+    }
   }
 
-  return {
-    items: rows.map((r) => {
+  const ids = rows.map((r) => Number(r.id)).filter((id) => Number.isFinite(id));
+  const [sensorCounts, prevGlucose, resetCooldowns] = await Promise.all([
+    sensorCountsForUsers(ids),
+    previousGlucoseForUsers(ids),
+    resetCooldownForUsers(ids),
+  ]);
+
+  const items = await Promise.all(
+    rows.map(async (r) => {
       const lastGlucoseValue =
         r.lastGlucoseValue == null
           ? null
           : Math.round(Number(r.lastGlucoseValue));
+      const counts = sensorCounts.get(Number(r.id)) || {
+        sensorCount: 0,
+        activeSensorCount: 0,
+      };
       return {
         id: r.id,
         fullName: r.fullName,
@@ -164,11 +333,27 @@ async function listUsers({ q = '', page = 1, pageSize = 20 } = {}) {
         lastLoginDeviceInfo: r.lastLoginDeviceInfo,
         lastReadingAt: r.lastReadingAt || null,
         lastGlucoseValue,
+        prevGlucoseValue: prevGlucose.get(Number(r.id)) ?? null,
+        sensorCount: counts.sensorCount,
+        activeSensorCount: counts.activeSensorCount,
         createdAt: r.createdAt,
         profileCompleted: Boolean(r.profileCompleted),
         phoneNumber: r.phoneNumber || null,
+        profilePictureUrl: await resolveProfilePictureUrl(
+          r.userPictureUrl,
+          r.profilePictureUrlRaw,
+        ),
+        ...(resetCooldowns.get(Number(r.id)) || {
+          resetCooldownUntil: null,
+          resetCooldownSeconds: 0,
+          resetDisabledReason: null,
+        }),
       };
     }),
+  );
+
+  return {
+    items,
     page: safePage,
     pageSize: safeSize,
     total,
@@ -197,21 +382,10 @@ async function getUser(userId) {
   );
   const profile = profiles[0] || {};
 
-  let profilePictureUrl = null;
-  const avatarKey =
-    storage.uploadedAvatarKey(profile.ProfilePictureUrl) ||
-    storage.uploadedAvatarKey(user.ProfilePictureUrl);
-  if (avatarKey) {
-    profilePictureUrl = await storage.getDisplayUrl(avatarKey);
-  } else {
-    for (const candidate of [profile.ProfilePictureUrl, user.ProfilePictureUrl]) {
-      const url = String(candidate || '').trim();
-      if (url.startsWith('https://') || url.startsWith('http://')) {
-        profilePictureUrl = url;
-        break;
-      }
-    }
-  }
+  const profilePictureUrl = await resolveProfilePictureUrl(
+    user.ProfilePictureUrl,
+    profile.ProfilePictureUrl,
+  );
 
   let devices = [];
   try {
@@ -362,6 +536,37 @@ async function getUser(userId) {
     sensors = [];
   }
 
+  let recentReadings = [];
+  try {
+    const readingRows = await query(
+      `SELECT GlucoseValue AS glucoseValue, MeasurementTime AS measuredAt
+       FROM GlucoseMeasurements
+       WHERE UserId=?
+       ORDER BY MeasurementTime DESC
+       LIMIT 16`,
+      [id],
+    );
+    recentReadings = readingRows
+      .slice()
+      .reverse()
+      .map((row) => ({
+        value:
+          row.glucoseValue == null
+            ? null
+            : Math.round(Number(row.glucoseValue)),
+        measuredAt: row.measuredAt || null,
+      }))
+      .filter((row) => row.value != null);
+  } catch {
+    recentReadings = [];
+  }
+
+  const lastReading = recentReadings[recentReadings.length - 1] || null;
+  const prevReading =
+    recentReadings.length > 1
+      ? recentReadings[recentReadings.length - 2]
+      : null;
+
   return {
     id: user.Id,
     fullName: user.FullName,
@@ -378,6 +583,12 @@ async function getUser(userId) {
     updatedAt: user.UpdatedAt,
     googleLinked: Boolean(user.GoogleSubjectId),
     profilePictureUrl,
+    lastGlucoseValue: lastReading?.value ?? null,
+    lastReadingAt: lastReading?.measuredAt ?? null,
+    prevGlucoseValue: prevReading?.value ?? null,
+    sensorCount: sensors.length,
+    activeSensorCount: sensors.filter((s) => s.isActive).length,
+    recentReadings,
     devices,
     sensors,
     profile: {
@@ -402,6 +613,7 @@ async function getUser(userId) {
         profile.CriticalGlucoseAlertsEnabled ?? true,
       ),
     },
+    ...(await resetCooldownForUser(id)),
   };
 }
 
@@ -473,34 +685,60 @@ async function createUser(body) {
   };
 }
 
-async function resetPassword(userId, body) {
+async function resetPassword(userId) {
   await ensureAuthTables();
   const id = Number(userId);
   if (!Number.isFinite(id)) throw new HttpError(400, 'Invalid user id.');
 
-  const newPassword = String(body.newPassword || '');
-  if (newPassword.length < 8 || newPassword.length > 128) {
-    throw new HttpError(400, 'Password must be 8–128 characters.');
-  }
-
   const users = await query(
-    'SELECT Id, Role, IsActive FROM Users WHERE Id=? LIMIT 1',
+    'SELECT Id, Email, FullName, IsActive FROM Users WHERE Id=? LIMIT 1',
     [id],
   );
   if (!users.length) throw new HttpError(404, 'User not found.');
+  if (!users[0].IsActive) {
+    throw new HttpError(400, 'Cannot reset password for an inactive account.');
+  }
+  if (!String(users[0].Email || '').trim()) {
+    throw new HttpError(400, 'This user has no registered email.');
+  }
 
-  const hash = await hashPassword(newPassword);
-  await query(
-    `UPDATE Users
-     SET PasswordHash=?, AccessToken=NULL, TokenVersion=TokenVersion+1,
-         UpdatedAt=UTC_TIMESTAMP()
-     WHERE Id=?`,
-    [hash, id],
-  );
+  const cooldown = await resetCooldownForUser(id);
+  if (cooldown.resetCooldownSeconds > 0) {
+    const waitMin = Math.max(1, Math.ceil(cooldown.resetCooldownSeconds / 60));
+    throw new HttpError(
+      429,
+      `${RESET_COOLDOWN_REASON} Try again in ${waitMin} minute${waitMin === 1 ? '' : 's'}.`,
+      {
+        code: 'RESET_COOLDOWN',
+        retryAfterSeconds: cooldown.resetCooldownSeconds,
+        resetCooldownUntil: cooldown.resetCooldownUntil,
+        resetDisabledReason: RESET_COOLDOWN_REASON,
+      },
+    );
+  }
 
+  const authService = require('./auth.service');
+  const result = await authService.issuePasswordResetLink(users[0]);
+  if (!result.sent) {
+    await query(
+      'UPDATE PasswordResetRequests SET IsUsed=1, UsedAt=UTC_TIMESTAMP() WHERE UserId=? AND IsUsed=0',
+      [id],
+    );
+    throw new HttpError(
+      502,
+      'Reset email could not be sent. Check mail settings and try again.',
+    );
+  }
+
+  const nextCooldown = cooldownFromSeconds(RESET_COOLDOWN_MINUTES * 60);
   return {
     success: true,
-    message: 'Password reset successfully. The user must sign in again.',
+    email: result.email,
+    expiresInMinutes: result.expiresInMinutes,
+    resetCooldownUntil: nextCooldown.resetCooldownUntil,
+    resetCooldownSeconds: nextCooldown.resetCooldownSeconds || RESET_COOLDOWN_MINUTES * 60,
+    resetDisabledReason: RESET_COOLDOWN_REASON,
+    message: `Password reset link sent to ${result.email}. The link expires in ${result.expiresInMinutes} minutes.`,
   };
 }
 
@@ -748,6 +986,7 @@ async function listRecentGlucose({
   page = 1,
   pageSize = 25,
   userId,
+  sensorId,
   q = '',
   date,
   dateFrom,
@@ -760,6 +999,13 @@ async function listRecentGlucose({
   const where = [];
   const params = [];
   let joinSensors = false;
+
+  const sid = Number(sensorId);
+  if (Number.isFinite(sid) && sid > 0) {
+    joinSensors = true;
+    where.push('g.SensorId = ?');
+    params.push(sid);
+  }
 
   const term = String(q || '').trim();
   if (term) {
@@ -777,7 +1023,7 @@ async function listRecentGlucose({
       );
       params.push(like, like, like, like, like);
     }
-  } else {
+  } else if (!(Number.isFinite(sid) && sid > 0)) {
     const uid = Number(userId);
     if (Number.isFinite(uid) && uid > 0) {
       where.push('g.UserId = ?');

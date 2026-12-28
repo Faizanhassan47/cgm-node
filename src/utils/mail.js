@@ -37,10 +37,16 @@ function siteLinks() {
     stripQuotes(process.env.APP_RESET_URL)?.replace(/\/reset-password\/?$/i, '') ||
     'https://cgm.gms-world.co';
   return {
+    webUrl: web.replace(/\/$/, ''),
     appUrl: stripQuotes(process.env.APP_DEEP_LINK || process.env.PUBLIC_APP_URL) || web,
     privacyUrl: stripQuotes(process.env.PRIVACY_URL) || `${web}/privacy`,
     supportUrl: stripQuotes(process.env.SUPPORT_URL) || `${web}/support`,
   };
+}
+
+function buildPasswordResetUrl(token) {
+  const links = siteLinks();
+  return `${links.webUrl}/reset-password?token=${encodeURIComponent(token)}`;
 }
 
 function isConfigured() {
@@ -214,6 +220,37 @@ async function sendVerificationOtp(fullName, email, otp) {
   }
 }
 
+async function sendPasswordResetLink(email, resetUrl) {
+  const subject = 'Reset your Circle password';
+  const text =
+    `Hello,\n\nUse this link to reset your Circle password:\n\n${resetUrl}\n\n` +
+    `This link expires in ${OTP_EXPIRES_MINUTES} minutes. If you did not request a password reset, please ignore this email.\n\nBest regards,\nCircle Support`;
+  const html = fillTemplate(loadTemplate('password-reset-link.html'), commonVars({
+    RESET_URL: resetUrl,
+  }));
+  try {
+    const sent = await sendMail({
+      to: email,
+      subject,
+      text,
+      html,
+      attachments: brandAttachments(),
+    });
+    if (!sent) {
+      console.error(
+        `[MAIL] Password-reset link for ${email} was not sent (SMTP not configured).`,
+      );
+    }
+    return sent;
+  } catch (err) {
+    console.error(
+      `[MAIL] Password reset link failed for ${email}:`,
+      err.message || err,
+    );
+    return false;
+  }
+}
+
 async function sendPasswordResetOtp(email, otp) {
   const subject = `${otp} is your Circle password reset code`;
   const text =
@@ -348,6 +385,8 @@ module.exports = {
   sendMail,
   sendVerificationOtp,
   sendPasswordResetOtp,
+  sendPasswordResetLink,
+  buildPasswordResetUrl,
   sendWelcomeEmail,
   sendFamilyCodeEmail,
   sendSensorUnpairOtp,

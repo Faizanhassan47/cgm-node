@@ -5,6 +5,8 @@ const { query } = require('../config/db');
 const { HttpError } = require('./errors');
 const { audit, clientIp } = require('./audit');
 
+const PASSWORD_RESET_MINUTES = 15;
+
 function jwtOptions() {
   const secret = process.env.JWT_SECRET;
   if (!secret) throw new Error('Missing JWT_SECRET in .env');
@@ -14,6 +16,7 @@ function jwtOptions() {
     audience: process.env.JWT_AUDIENCE || 'CGM.PatientApp',
     accessMinutes: Number(process.env.JWT_EXPIRY_MINUTES || 60),
     refreshDays: Number(process.env.REFRESH_TOKEN_EXPIRY_DAYS || 30),
+    passwordResetMinutes: PASSWORD_RESET_MINUTES,
   };
 }
 
@@ -68,6 +71,40 @@ function verifyToken(token) {
   });
 }
 
+function signPasswordResetToken(user, jti) {
+  const jwtCfg = jwtOptions();
+  return jwt.sign(
+    {
+      sub: String(user.Id ?? user.id),
+      email: user.Email ?? user.email,
+      token_type: 'password_reset',
+      jti: String(jti),
+    },
+    jwtCfg.secret,
+    {
+      expiresIn: `${jwtCfg.passwordResetMinutes}m`,
+      issuer: jwtCfg.issuer,
+      audience: jwtCfg.audience,
+      algorithm: 'HS256',
+    },
+  );
+}
+
+function verifyPasswordResetToken(token) {
+  try {
+    const payload = verifyToken(token);
+    if (payload.token_type !== 'password_reset' || !payload.jti) {
+      return { ok: false, expired: false, payload: null };
+    }
+    return { ok: true, expired: false, payload };
+  } catch (err) {
+    if (err && err.name === 'TokenExpiredError') {
+      return { ok: false, expired: true, payload: null };
+    }
+    return { ok: false, expired: false, payload: null };
+  }
+}
+
 function requireAuth(req, _res, next) {
   const header = req.headers.authorization || '';
   const token = header.replace(/^Bearer\s+/i, '').trim();
@@ -79,7 +116,10 @@ function requireAuth(req, _res, next) {
   const t0 = process.hrtime.bigint();
   try {
     const payload = verifyToken(token);
-    if (payload.token_type === 'refresh') {
+    if (
+      payload.token_type === 'refresh' ||
+      payload.token_type === 'password_reset'
+    ) {
       audit('auth_refresh_as_access', { ip: clientIp(req), path: req.path });
       return next(new HttpError(401, 'Invalid access token.'));
     }
@@ -230,11 +270,14 @@ async function requireAdmin(req, _res, next) {
 module.exports = {
   signAccessToken,
   signRefreshToken,
+  signPasswordResetToken,
   verifyToken,
+  verifyPasswordResetToken,
   requireAuth,
   requireActiveUser,
   requireAdmin,
   requireSelfParam,
   jwtOptions,
   invalidateActiveUserCache,
+  PASSWORD_RESET_MINUTES,
 };
