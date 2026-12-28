@@ -63,7 +63,11 @@ const authValidators = {
       .withMessage('Password must be 8–128 characters.'),
     // App may send OTP as `code`, or the verified reset token as `token` / `tokenOrCode`.
     body().custom((_, { req }) => {
-      const value = req.body?.code ?? req.body?.token ?? req.body?.tokenOrCode;
+      const value =
+        req.body?.code ??
+        req.body?.token ??
+        req.body?.tokenOrCode ??
+        req.cookies?.passwordResetToken;
       if (value == null || String(value).trim() === '') {
         throw new Error('Code or reset token required.');
       }

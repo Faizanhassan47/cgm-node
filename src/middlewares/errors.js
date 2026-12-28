@@ -75,6 +75,7 @@ function errorHandler(err, req, res, _next) {
     Object.assign(body, err.extra);
   } else if (err.extra && status < 500 && isProd) {
     if (err.extra.code) body.code = err.extra.code;
+    if (err.extra.expired != null) body.expired = err.extra.expired;
     if (err.extra.retryAfterSeconds != null) {
       body.retryAfterSeconds = err.extra.retryAfterSeconds;
     }

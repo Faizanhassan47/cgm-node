@@ -224,7 +224,7 @@ async function sendVerificationOtp(fullName, email, otp) {
 async function sendPasswordResetLink(email, resetUrl) {
   const subject = 'Reset your Circle password';
   const text =
-    `Hello,\n\nUse this link to reset your Circle password:\n\n${resetUrl}\n\n` +
+    `Hello,\n\nUse the Reset password button in this email to choose a new Circle password.\n\n` +
     `This link expires in ${OTP_EXPIRES_MINUTES} minutes. If you did not request a password reset, please ignore this email.\n\nBest regards,\nCircle Support`;
   const html = fillTemplate(loadTemplate('password-reset-link.html'), commonVars({
     RESET_URL: resetUrl,

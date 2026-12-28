@@ -769,16 +769,30 @@ async function issuePasswordResetLink(user) {
   };
 }
 
+function resetExpiresInSeconds(expUnix) {
+  const exp = Number(expUnix);
+  if (!Number.isFinite(exp) || exp <= 0) return 0;
+  return Math.max(0, exp - Math.floor(Date.now() / 1000));
+}
+
 async function validateResetLink(token) {
   const raw = String(token || '').trim();
-  if (!raw) return { valid: false, expired: true };
+  if (!raw) return { valid: false, expired: true, expiresInSeconds: 0 };
   const checked = verifyPasswordResetToken(raw);
-  if (checked.expired) return { valid: false, expired: true };
-  if (!checked.ok) return { valid: false, expired: false };
+  if (checked.expired) return { valid: false, expired: true, expiresInSeconds: 0 };
+  if (!checked.ok) return { valid: false, expired: false, expiresInSeconds: 0 };
   await ensureAuthTables();
   const row = await findValidResetRequest(checked.payload);
-  if (!row) return { valid: false, expired: true };
-  return { valid: true, expired: false, email: row.Email };
+  if (!row) return { valid: false, expired: true, expiresInSeconds: 0 };
+  const expiresInSeconds = resetExpiresInSeconds(checked.payload.exp);
+  if (!expiresInSeconds) return { valid: false, expired: true, expiresInSeconds: 0 };
+  return {
+    valid: true,
+    expired: false,
+    email: row.Email,
+    expiresInSeconds,
+    expiresInMinutes: PASSWORD_RESET_MINUTES,
+  };
 }
 
 async function requestResetLink(body) {
@@ -851,16 +865,24 @@ async function verifyReset(body) {
   const email = String(body.email || '').trim().toLowerCase();
   const code = String(body.code || '').trim();
   const rows = await query(
-    `SELECT Token FROM PasswordResetRequests
+    `SELECT Token,
+            TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), ExpiresAt) AS expiresInSeconds
+     FROM PasswordResetRequests
      WHERE Email=? AND OtpCode=? AND IsUsed=0 AND ExpiresAt>UTC_TIMESTAMP()
      ORDER BY CreatedAt DESC LIMIT 1`,
     [email, code],
   );
   if (!rows.length) throw new HttpError(400, 'Invalid or expired reset code.');
+  const expiresInSeconds = Math.max(0, Number(rows[0].expiresInSeconds) || 0);
+  if (!expiresInSeconds) {
+    throw new HttpError(400, 'Invalid or expired reset code.');
+  }
   return {
     success: true,
     message: 'Code verified successfully.',
     resetToken: rows[0].Token,
+    expiresInSeconds,
+    expiresInMinutes: PASSWORD_RESET_MINUTES,
   };
 }
 

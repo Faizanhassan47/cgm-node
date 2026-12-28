@@ -5,6 +5,9 @@ const {
   setRefreshCookie,
   clearRefreshCookie,
   readRefreshToken,
+  setPasswordResetCookie,
+  clearPasswordResetCookie,
+  readPasswordResetToken,
 } = require('../utils/auth-cookies');
 
 function sendAuth(req, res, payload) {
@@ -60,11 +63,32 @@ async function verifyResetCode(req, res) {
 }
 
 async function resetPassword(req, res) {
-  res.json(await authService.resetPassword(req.body || {}));
+  const token = readPasswordResetToken(req);
+  try {
+    const result = await authService.resetPassword({
+      ...(req.body || {}),
+      token,
+      tokenOrCode: token,
+    });
+    clearPasswordResetCookie(res, req);
+    res.json(result);
+  } catch (err) {
+    if (err?.extra?.expired || err?.extra?.code === 'LINK_EXPIRED') {
+      clearPasswordResetCookie(res, req);
+    }
+    throw err;
+  }
 }
 
 async function validateResetLink(req, res) {
-  res.json(await authService.validateResetLink(req.query.token));
+  const token = readPasswordResetToken(req);
+  const result = await authService.validateResetLink(token);
+  if (result?.valid) {
+    setPasswordResetCookie(res, token, req, result.expiresInSeconds);
+  } else {
+    clearPasswordResetCookie(res, req);
+  }
+  res.json(result);
 }
 
 async function requestResetLink(req, res) {
