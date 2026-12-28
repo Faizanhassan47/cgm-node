@@ -35,7 +35,7 @@ function siteLinks() {
   const web =
     stripQuotes(process.env.PUBLIC_WEB_URL) ||
     stripQuotes(process.env.APP_RESET_URL)?.replace(/\/reset-password\/?$/i, '') ||
-    'https://cgm.gms-world.co';
+    'https://circle-dashboard.gms-world.com';
   return {
     webUrl: web.replace(/\/$/, ''),
     appUrl: stripQuotes(process.env.APP_DEEP_LINK || process.env.PUBLIC_APP_URL) || web,
@@ -46,7 +46,8 @@ function siteLinks() {
 
 function buildPasswordResetUrl(token) {
   const links = siteLinks();
-  return `${links.webUrl}/reset-password?token=${encodeURIComponent(token)}`;
+  // Land on `/` so static hosts that 404 unknown paths still open the SPA.
+  return `${links.webUrl}/?token=${encodeURIComponent(token)}`;
 }
 
 function isConfigured() {
