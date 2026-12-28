@@ -8,6 +8,7 @@ const MAIL_ROOT = path.join(__dirname, '..', '..', 'mail');
 const TEMPLATE_DIR = path.join(MAIL_ROOT, 'templates');
 const ASSET_DIR = path.join(MAIL_ROOT, 'assets');
 const OTP_EXPIRES_MINUTES = 15;
+const DASHBOARD_WEB_URL = 'https://circle-dashboard.gms-world.com';
 
 function stripQuotes(value) {
   return String(value || '').replace(/^['"]|['"]$/g, '').trim();
@@ -31,13 +32,30 @@ function smtp() {
   };
 }
 
+function hostnameOf(value) {
+  try {
+    const raw = stripQuotes(value);
+    if (!raw) return '';
+    const url = new URL(raw.includes('://') ? raw : `https://${raw}`);
+    return url.hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+/** Reset emails must open the Circle dashboard, never the marketing site. */
+function dashboardWebUrl() {
+  const configured = stripQuotes(process.env.PUBLIC_WEB_URL).replace(/\/$/, '');
+  if (hostnameOf(configured) === 'circle-dashboard.gms-world.com') {
+    return configured.replace(/\/reset-password$/i, '');
+  }
+  return DASHBOARD_WEB_URL;
+}
+
 function siteLinks() {
-  const web =
-    stripQuotes(process.env.PUBLIC_WEB_URL) ||
-    stripQuotes(process.env.APP_RESET_URL)?.replace(/\/reset-password\/?$/i, '') ||
-    'https://circle-dashboard.gms-world.com';
+  const web = dashboardWebUrl();
   return {
-    webUrl: web.replace(/\/$/, ''),
+    webUrl: web,
     appUrl: stripQuotes(process.env.APP_DEEP_LINK || process.env.PUBLIC_APP_URL) || web,
     privacyUrl: stripQuotes(process.env.PRIVACY_URL) || `${web}/privacy`,
     supportUrl: stripQuotes(process.env.SUPPORT_URL) || `${web}/support`,
@@ -45,9 +63,7 @@ function siteLinks() {
 }
 
 function buildPasswordResetUrl(token) {
-  const links = siteLinks();
-  // Land on `/` so static hosts that 404 unknown paths still open the SPA.
-  return `${links.webUrl}/?token=${encodeURIComponent(token)}`;
+  return `${dashboardWebUrl()}/reset-password?token=${encodeURIComponent(token)}`;
 }
 
 function isConfigured() {
