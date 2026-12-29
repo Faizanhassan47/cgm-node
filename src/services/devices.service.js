@@ -2,6 +2,7 @@
 
 const { query } = require('../config/db');
 const { HttpError } = require('../middlewares/errors');
+const { syncExpiredSensorsAndDevices } = require('./sensor-expiry.service');
 
 function view(d) {
   const created =
@@ -35,6 +36,11 @@ async function owned(id, userId) {
 }
 
 async function list(userId) {
+  try {
+    await syncExpiredSensorsAndDevices();
+  } catch (err) {
+    console.warn('[Devices] expiry sync failed:', err.message || err);
+  }
   const rows = await query(
     'SELECT * FROM CGMDevices WHERE UserId=? AND IsActive=1 ORDER BY Id DESC',
     [userId],
@@ -54,7 +60,8 @@ function normalizeBleKey(value) {
 }
 
 /**
- * Find an active CGMDevices row for this user by SerialNumber or BleDeviceName.
+ * Find a CGMDevices row for this user by SerialNumber or BleDeviceName.
+ * Includes inactive rows so a reconnect can reactivate the same device.
  * Used to decide warm-up: known BLE → skip countdown; new BLE → show it.
  */
 async function findByBleOrSerial(userId, identity) {
@@ -65,8 +72,8 @@ async function findByBleOrSerial(userId, identity) {
   // SQL REPLACE(...) = ? then throws "Illegal mix of collations".
   const rows = await query(
     `SELECT * FROM CGMDevices
-     WHERE UserId=? AND IsActive=1
-     ORDER BY Id DESC`,
+     WHERE UserId=?
+     ORDER BY IsActive DESC, Id DESC`,
     [userId],
   );
   return (

@@ -5,7 +5,18 @@ const { HttpError } = require('../middlewares/errors');
 const { hashPassword, makeReferralCode } = require('../utils/crypto');
 const { ensureAuthTables } = require('../utils/ensure-auth-tables');
 const activityService = require('./activity.service');
+const phoneHardware = require('./phone-hardware.service');
+const profileService = require('./profile.service');
 const storage = require('./storage.service');
+const { syncExpiredSensorsAndDevices } = require('./sensor-expiry.service');
+
+async function syncDeviceExpiry() {
+  try {
+    await syncExpiredSensorsAndDevices();
+  } catch (err) {
+    console.warn('[Admin] expiry sync failed:', err.message || err);
+  }
+}
 
 const RESET_COOLDOWN_MINUTES = 5;
 const RESET_COOLDOWN_REASON =
@@ -362,6 +373,7 @@ async function listUsers({ q = '', page = 1, pageSize = 20 } = {}) {
 }
 
 async function getUser(userId) {
+  await syncDeviceExpiry();
   await ensureAuthTables();
   const id = Number(userId);
   if (!Number.isFinite(id)) throw new HttpError(400, 'Invalid user id.');
@@ -395,6 +407,7 @@ async function getUser(userId) {
        FROM CGMDevices WHERE UserId=? ORDER BY IsActive DESC, Id DESC LIMIT 10`,
       [id],
     );
+    const phoneByDevice = await phoneHardware.phoneModelsByDevice(id);
     devices = deviceRows.map((d) => ({
       id: d.Id,
       name: d.DeviceName || d.DeviceModel || d.SerialNumber || `Device ${d.Id}`,
@@ -405,6 +418,7 @@ async function getUser(userId) {
       isActive: Boolean(d.IsActive),
       lastSeenAt: d.LastConnectedAt || null,
       createdAt: d.CreatedAt || null,
+      phoneModel: phoneByDevice.get(Number(d.Id)) || null,
     }));
   } catch {
     devices = [];
@@ -460,6 +474,16 @@ async function getUser(userId) {
       session = await sensorSessions.currentSession(id);
     } catch {
       session = null;
+    }
+
+    let readingDayMap = new Map();
+    try {
+      readingDayMap = await readingDaysBySensorId(sensorRows.map((s) => s.Id));
+    } catch (err) {
+      console.warn(
+        '[ADMIN] getUser reading-day count failed:',
+        err?.message || err,
+      );
     }
 
     const now = Date.now();
@@ -530,6 +554,7 @@ async function getUser(userId) {
           endsMs != null ? new Date(endsMs).toISOString() : null,
         remainingSeconds,
         sessionLabel: dayLabel,
+        readingDays: readingDayMap.get(Number(s.Id)) || 0,
       };
     });
   } catch {
@@ -566,6 +591,9 @@ async function getUser(userId) {
     recentReadings.length > 1
       ? recentReadings[recentReadings.length - 2]
       : null;
+  const phone = await phoneHardware.latestPhoneModel(id);
+  const fallbackPhone = devices.find((device) => device.phoneModel)?.phoneModel || null;
+  const phoneModel = phone.phoneModel || fallbackPhone;
 
   return {
     id: user.Id,
@@ -579,6 +607,8 @@ async function getUser(userId) {
     lastLoginAt: user.LastLoginAt,
     lastLoginDeviceId: user.LastLoginDeviceId,
     lastLoginDeviceInfo: user.LastLoginDeviceInfo,
+    phoneModel,
+    phoneOsVersion: phone.phoneOsVersion,
     createdAt: user.CreatedAt,
     updatedAt: user.UpdatedAt,
     googleLinked: Boolean(user.GoogleSubjectId),
@@ -796,9 +826,30 @@ async function updateUserRole(userId, body, actorUserId) {
   };
 }
 
+const SENSOR_LIFE_DAYS = 14;
+
+/** Distinct local calendar days (UTC+5) that this sensor actually sent readings. */
+async function readingDaysBySensorId(sensorIds) {
+  const ids = [...new Set(sensorIds.map((id) => Number(id)).filter((id) => id > 0))];
+  const days = new Map();
+  if (!ids.length) return days;
+  const rows = await query(
+    `SELECT SensorId AS sensorId,
+            COUNT(DISTINCT DATE(DATE_ADD(MeasurementTime, INTERVAL 5 HOUR))) AS readingDays
+     FROM GlucoseMeasurements
+     WHERE SensorId IN (${ids.map(() => '?').join(',')})
+     GROUP BY SensorId`,
+    ids,
+  );
+  for (const row of rows) {
+    days.set(Number(row.sensorId), Number(row.readingDays) || 0);
+  }
+  return days;
+}
+
 async function listSensors({ q = '', page = 1, pageSize = 20 } = {}) {
   const safePage = Math.max(1, Number(page) || 1);
-  const safeSize = Math.min(100, Math.max(1, Number(pageSize) || 20));
+  const safeSize = Math.min(300, Math.max(1, Number(pageSize) || 20));
   const offset = (safePage - 1) * safeSize;
   const term = String(q || '').trim();
   const like = `%${term}%`;
@@ -878,20 +929,25 @@ async function listSensors({ q = '', page = 1, pageSize = 20 } = {}) {
     );
   }
 
+  let readingDays = null;
+  try {
+    readingDays = await readingDaysBySensorId(rows.map((r) => r.id));
+  } catch (err) {
+    console.warn(
+      '[ADMIN] listSensors reading-day count failed:',
+      err?.message || err,
+    );
+  }
+
   return {
     items: rows.map((r) => {
-      const started = r.startedAt || r.activatedAt;
-      let sessionLabel = null;
-      if (started) {
-        const startMs = new Date(started).getTime();
-        if (!Number.isNaN(startMs)) {
-          const day = Math.max(
-            1,
-            Math.floor((Date.now() - startMs) / (24 * 60 * 60 * 1000)) + 1,
-          );
-          sessionLabel = `Day ${Math.min(day, 14)} of 14`;
-        }
-      }
+      const days = readingDays
+        ? readingDays.get(Number(r.id)) || 0
+        : null;
+      const sessionLabel =
+        days == null
+          ? null
+          : `${Math.min(SENSOR_LIFE_DAYS, Math.max(0, days))}/${SENSOR_LIFE_DAYS}`;
       const lastGlucoseValue =
         r.lastGlucoseValue == null ? null : Math.round(Number(r.lastGlucoseValue));
       return {
@@ -907,6 +963,7 @@ async function listSensors({ q = '', page = 1, pageSize = 20 } = {}) {
         lastReadingAt: r.lastGlucoseAt || r.lastReadingAt || null,
         lastGlucoseValue,
         deviceId: r.deviceId || null,
+        readingDays: days,
         sessionLabel,
       };
     }),
@@ -918,6 +975,7 @@ async function listSensors({ q = '', page = 1, pageSize = 20 } = {}) {
 }
 
 async function listDevices({ q = '', page = 1, pageSize = 20 } = {}) {
+  await syncDeviceExpiry();
   const safePage = Math.max(1, Number(page) || 1);
   const safeSize = Math.min(100, Math.max(1, Number(pageSize) || 20));
   const offset = (safePage - 1) * safeSize;
@@ -993,7 +1051,7 @@ async function listRecentGlucose({
   dateTo,
 } = {}) {
   const safePage = Math.max(1, Number(page) || 1);
-  const safeSize = Math.min(100, Math.max(1, Number(pageSize) || 25));
+  const safeSize = Math.min(300, Math.max(1, Number(pageSize) || 25));
   const offset = (safePage - 1) * safeSize;
 
   const where = [];
@@ -1058,11 +1116,14 @@ async function listRecentGlucose({
   try {
     let total;
     if (where.length) {
+      const countFrom = term
+        ? `FROM GlucoseMeasurements g
+         LEFT JOIN Users u ON u.Id = g.UserId
+         ${sensorJoin}`
+        : 'FROM GlucoseMeasurements g';
       const countRows = await query(
         `SELECT COUNT(*) AS total
-         FROM GlucoseMeasurements g
-         LEFT JOIN Users u ON u.Id = g.UserId
-         ${sensorJoin}
+         ${countFrom}
          ${whereSql}`,
         params,
       );
@@ -1132,6 +1193,52 @@ async function listActivityLogs(opts = {}) {
   return activityService.listActivityLogs(opts);
 }
 
+async function listSensorGlucoseSeries({ userId, sensorId } = {}) {
+  const uid = Number(userId);
+  const sid = Number(sensorId);
+  if (!Number.isFinite(uid) || uid <= 0) throw new HttpError(400, 'Invalid user id.');
+  if (!Number.isFinite(sid) || sid <= 0) throw new HttpError(400, 'Invalid sensor id.');
+
+  const owned = await query(
+    `SELECT Id
+     FROM Sensors
+     WHERE Id=?
+       AND (UserId=? OR DeviceId IN (SELECT Id FROM CGMDevices WHERE UserId=?))
+     LIMIT 1`,
+    [sid, uid, uid],
+  );
+  if (!owned.length) throw new HttpError(404, 'Sensor not found for this user.');
+
+  const rows = await query(
+    `SELECT GlucoseValue AS glucoseValue, MeasurementTime AS measurementTime
+     FROM GlucoseMeasurements
+     WHERE SensorId=?
+     ORDER BY MeasurementTime ASC`,
+    [sid],
+  );
+
+  return {
+    sensorId: sid,
+    userId: uid,
+    items: (rows || [])
+      .map((row) => ({
+        glucoseValue:
+          row.glucoseValue == null ? null : Math.round(Number(row.glucoseValue)),
+        measurementTime: row.measurementTime || null,
+      }))
+      .filter((row) => row.glucoseValue != null && row.measurementTime),
+  };
+}
+
+async function updateUserProfile(userId, body) {
+  const id = Number(userId);
+  if (!Number.isFinite(id)) throw new HttpError(400, 'Invalid user id.');
+  const users = await query('SELECT Id FROM Users WHERE Id=? LIMIT 1', [id]);
+  if (!users.length) throw new HttpError(404, 'User not found.');
+  await profileService.updateProfile(id, body || {}, { requireActive: false });
+  return { user: await getUser(id) };
+}
+
 module.exports = {
   stats,
   listUsers,
@@ -1139,8 +1246,10 @@ module.exports = {
   createUser,
   resetPassword,
   updateUserRole,
+  updateUserProfile,
   listSensors,
   listDevices,
   listRecentGlucose,
+  listSensorGlucoseSeries,
   listActivityLogs,
 };

@@ -32,10 +32,23 @@ router.patch(
   ...adminValidators.updateRole,
   asyncHandler(ctrl.updateUserRole),
 );
+router.patch('/users/:id/profile', asyncHandler(ctrl.updateUserProfile));
 router.get('/sensors', asyncHandler(ctrl.listSensors));
 router.get('/devices', asyncHandler(ctrl.listDevices));
+router.get('/glucose/series', asyncHandler(ctrl.listSensorGlucoseSeries));
 router.get('/glucose', asyncHandler(ctrl.listRecentGlucose));
 router.get('/family-data', asyncHandler(ctrl.listFamilyData));
 router.get('/logs', asyncHandler(ctrl.listActivityLogs));
+router.get('/inventory', asyncHandler(ctrl.listInventory));
+router.post(
+  '/inventory',
+  ...adminValidators.createInventory,
+  asyncHandler(ctrl.createInventory),
+);
+router.post(
+  '/inventory/bulk',
+  ctrl.receiveInventoryFile,
+  asyncHandler(ctrl.bulkCreateInventory),
+);
 
 module.exports = router;

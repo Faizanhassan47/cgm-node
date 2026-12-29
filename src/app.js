@@ -65,6 +65,9 @@ const {
   startNotificationWorkers,
   stopNotificationWorkers,
 } = require('./workers/notification.worker');
+const {
+  syncExpiredSensorsAndDevices,
+} = require('./services/sensor-expiry.service');
 
 // ======================================================
 // ROUTES
@@ -78,6 +81,7 @@ const authRoutes = require('./routes/auth.routes');
 const profileRoutes = require('./routes/profile.routes');
 const adminRoutes = require('./routes/admin.routes');
 const devicesRoutes = require('./routes/devices.routes');
+const deviceHardwareRoutes = require('./routes/device-hardware.routes');
 const sensorsRoutes = require('./routes/sensors.routes');
 const sensorSessionsRoutes = require('./routes/sensor-sessions.routes');
 const glucoseRoutes = require('./routes/glucose.routes');
@@ -463,6 +467,12 @@ function createApp() {
     devicesRoutes
   );
 
+  app.use(
+    '/api/DeviceHardware',
+    traceRoute('device-hardware.routes.js', '/api/DeviceHardware'),
+    deviceHardwareRoutes
+  );
+
   // ====================================================
   // SENSOR APIs
   // ====================================================
@@ -671,6 +681,7 @@ async function runMain() {
   });
 
   let server = null;
+  let sensorExpiryTimer = null;
 
   try {
     // 1) Bind HTTP immediately so /health answers and Hostinger is happy.
@@ -746,12 +757,32 @@ async function runMain() {
       );
     }
 
+    const runSensorExpirySync = async () => {
+      try {
+        const result = await syncExpiredSensorsAndDevices();
+        if (result.sensors || result.sessions || result.devices) {
+          console.log('[sensor-expiry]', result);
+        }
+      } catch (err) {
+        console.warn('[sensor-expiry]', err && (err.message || err));
+      }
+    };
+    await runSensorExpirySync();
+    sensorExpiryTimer = setInterval(() => {
+      void runSensorExpirySync();
+    }, 60_000);
+    if (typeof sensorExpiryTimer.unref === 'function') sensorExpiryTimer.unref();
+
     if (!shutdownRegistered) {
       shutdownRegistered = true;
       const shutdown = async (signal) => {
         console.log(`[proc] ${signal} shutting down…`);
         if (shouldRunWorkers(env.processRole)) {
           stopNotificationWorkers();
+        }
+        if (sensorExpiryTimer) {
+          clearInterval(sensorExpiryTimer);
+          sensorExpiryTimer = null;
         }
         if (server) {
           await new Promise((resolve) => server.close(resolve));

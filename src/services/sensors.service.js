@@ -4,6 +4,10 @@ const { query } = require('../config/db');
 const { HttpError } = require('../middlewares/errors');
 const sensorSessions = require('./sensor-sessions.service');
 const devices = require('./devices.service');
+const {
+  syncExpiredSensorsAndDevices,
+  deactivateDeviceIfNoLiveSensor,
+} = require('./sensor-expiry.service');
 
 function view(s, extra = {}) {
   const now = new Date();
@@ -48,10 +52,12 @@ async function ensureFromSession(userId) {
   const serial = String(session?.sensorId || '').trim();
   if (!serial) return null;
 
+  if (session.lifeExpired) return null;
+
   const device = await devices.findByBleOrSerial(userId, serial);
-  if (!device) {
+  if (!device || !Number(device.IsActive)) {
     console.warn(
-      `[Sensors] ensureFromSession: no CGMDevices for user=${userId} serial=${serial}`,
+      `[Sensors] ensureFromSession: no active CGMDevices for user=${userId} serial=${serial}`,
     );
     return null;
   }
@@ -138,6 +144,11 @@ async function ensureFromSession(userId) {
 }
 
 async function active(userId) {
+  try {
+    await syncExpiredSensorsAndDevices();
+  } catch (err) {
+    console.warn('[Sensors] expiry sync failed:', err.message || err);
+  }
   let rows = await query(
     `SELECT * FROM Sensors
      WHERE UserId=? AND IsActive=1 AND Status<>'Expired'
@@ -156,6 +167,7 @@ async function active(userId) {
       `UPDATE Sensors SET Status='Expired', IsActive=0, EndedAt=COALESCE(EndedAt, ExpiresAt) WHERE Id=?`,
       [s.Id],
     );
+    await deactivateDeviceIfNoLiveSensor(s.DeviceId);
     const recovered = await ensureFromSession(userId);
     if (!recovered) throw new HttpError(404, 'No active sensor found.');
     s = recovered;
@@ -290,6 +302,7 @@ async function stop(userId) {
   } catch (err) {
     console.error('[Sensors] sensor_sessions end failed:', err.message || err);
   }
+  await deactivateDeviceIfNoLiveSensor(rows[0].DeviceId);
   return { message: 'Sensor stopped.' };
 }
 

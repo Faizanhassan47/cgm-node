@@ -130,6 +130,20 @@ const adminValidators = {
     validate,
   ],
   resetPassword: [validate],
+  createInventory: [
+    body('serialNumber')
+      .isString()
+      .trim()
+      .notEmpty()
+      .withMessage('Serial number is required.')
+      .isLength({ max: 100 }),
+    body('deviceType').optional({ values: 'falsy' }).isString().isLength({ max: 50 }),
+    body('deviceModel').optional({ values: 'falsy' }).isString().isLength({ max: 50 }),
+    body('bleDeviceName').optional({ values: 'falsy' }).isString().isLength({ max: 100 }),
+    body('batchNumber').optional({ values: 'falsy' }).isString().isLength({ max: 100 }),
+    body('manufacturingDate').optional({ values: 'falsy' }).isString().isLength({ max: 32 }),
+    validate,
+  ],
   updateRole: [
     body('role')
       .isString()

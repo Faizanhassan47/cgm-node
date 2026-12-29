@@ -4,9 +4,11 @@ const { query } = require('../config/db');
 const { HttpError } = require('../middlewares/errors');
 const storage = require('./storage.service');
 
-async function load(userId) {
+async function load(userId, { requireActive = true } = {}) {
   const users = await query('SELECT * FROM Users WHERE Id=? LIMIT 1', [userId]);
-  if (!users.length || !users[0].IsActive) throw new HttpError(404, 'User not found.');
+  if (!users.length || (requireActive && !users[0].IsActive)) {
+    throw new HttpError(404, 'User not found.');
+  }
   let profiles = await query('SELECT * FROM PatientProfile WHERE UserId=? LIMIT 1', [userId]);
   if (!profiles.length) {
     await query(
@@ -86,8 +88,8 @@ async function getProfile(userId) {
   return view(user, profile);
 }
 
-async function updateProfile(userId, body) {
-  const { user, profile } = await load(userId);
+async function updateProfile(userId, body, opts) {
+  const { user, profile } = await load(userId, opts);
   const fullName = String(body.fullName || user.FullName).trim();
   if (!fullName) throw new HttpError(400, 'fullName is required.');
 

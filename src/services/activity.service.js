@@ -101,7 +101,7 @@ async function listActivityLogs({
   await ensureActivityLogsTable();
 
   const safePage = Math.max(1, Number(page) || 1);
-  const safeSize = Math.min(100, Math.max(1, Number(pageSize) || 25));
+  const safeSize = Math.min(300, Math.max(1, Number(pageSize) || 25));
   const offset = (safePage - 1) * safeSize;
 
   const where = [];

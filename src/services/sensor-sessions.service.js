@@ -4,6 +4,9 @@ const { pool, query } = require('../config/db');
 const { HttpError } = require('../middlewares/errors');
 const devices = require('./devices.service');
 const {
+  deactivateUserDevicesWithoutLiveSensor,
+} = require('./sensor-expiry.service');
+const {
   ensureSensorSessionColumns,
 } = require('../utils/ensure-sensor-session-columns');
 const { ensureAuthTables } = require('../utils/ensure-auth-tables');
@@ -124,6 +127,18 @@ async function fetchCurrent(userId, connection) {
     [userId],
   );
   if (!rows[0]) return null;
+  const expiresAt = rows[0].expires_at ? new Date(rows[0].expires_at) : null;
+  if (expiresAt && !Number.isNaN(expiresAt.getTime()) && expiresAt.getTime() <= Date.now()) {
+    if (!connection) {
+      await query(
+        `UPDATE sensor_sessions
+         SET status = 'ended'
+         WHERE id = ? AND user_id = ? AND status IN ('warming_up', 'active')`,
+        [rows[0].id, userId],
+      );
+    }
+    return null;
+  }
   // Auto-fix stale warming_up so Home never shows a dead countdown.
   if (!connection) {
     return promoteIfDue(rows[0], userId);
@@ -140,6 +155,7 @@ async function claimSensorAcrossUsers(userId, sensorId) {
   const key = devices.normalizeBleKey(sensorId);
   if (!key) return;
 
+  const claimedUsers = new Set();
   const live = await query(
     `SELECT id, user_id, sensor_id FROM sensor_sessions
      WHERE status IN ('warming_up', 'active')`,
@@ -147,6 +163,7 @@ async function claimSensorAcrossUsers(userId, sensorId) {
   for (const row of live) {
     if (Number(row.user_id) === Number(userId)) continue;
     if (devices.normalizeBleKey(row.sensor_id) !== key) continue;
+    claimedUsers.add(Number(row.user_id));
     await query(
       `UPDATE sensor_sessions
        SET status = 'ended',
@@ -166,6 +183,7 @@ async function claimSensorAcrossUsers(userId, sensorId) {
   for (const row of activeSensors) {
     if (Number(row.UserId) === Number(userId)) continue;
     if (devices.normalizeBleKey(row.SensorIdentifier) !== key) continue;
+    claimedUsers.add(Number(row.UserId));
     await query(
       `UPDATE Sensors
        SET IsActive = 0,
@@ -177,6 +195,17 @@ async function claimSensorAcrossUsers(userId, sensorId) {
     console.log(
       `[SENSOR] stopped Sensors Id=${row.Id} user=${row.UserId} — claimed by user=${userId}`,
     );
+  }
+
+  for (const claimedUserId of claimedUsers) {
+    try {
+      await deactivateUserDevicesWithoutLiveSensor(claimedUserId);
+    } catch (err) {
+      console.warn(
+        '[sensor-sessions] claimed device deactivate failed:',
+        err.message || err,
+      );
+    }
   }
 }
 
@@ -399,6 +428,12 @@ async function permanentlyUnpair(userId, body = {}) {
     );
   } catch (_) {
     /* Sensors table optional in some envs */
+  }
+
+  try {
+    await deactivateUserDevicesWithoutLiveSensor(userId);
+  } catch (err) {
+    console.warn('[sensor-sessions] device deactivate failed:', err.message || err);
   }
 
   const updatedRows = await query(
